@@ -3,29 +3,20 @@ policies:
   # 📦 ECS / FARGATE
   # ========================================
   - name: leftsize-idle-ecs-container-instances
-    description: "Find ECS clusters with idle container instances due to high ASG minimum capacity"
+    description: |
+      Find ECS capacity-provider Auto Scaling groups with a minimum of 3 or more
+      instances. A high minimum keeps container instances running even when no
+      tasks need them. This flags the configuration for review; it does not
+      measure ECS utilization.
     resource: aws.asg
     filters:
-      # ASG must be associated with an ECS cluster (has specific tag)
+      # ECS adds the AmazonECSManaged tag when the group backs a capacity provider
+      # (https://docs.aws.amazon.com/AmazonECS/latest/developerguide/cluster-auto-scaling.html).
+      # Customers can't create aws:-prefixed tags, so there is no cluster-name tag to match on.
       - type: value
-        key: 'Tags'
+        key: 'tag:AmazonECSManaged'
         value: present
-      - or:
-        - type: value
-          key: 'tag:aws:ecs:cluster-name'
-          value: present
-        # Or tagged as ECS capacity provider
-        - type: value
-          key: 'tag:AmazonECSManaged'
-          value: present
-      # ASG has minimum capacity > 1
-      - type: value
-        key: 'MinSize'
-        op: greater-than
-        value: 1
-      # Check if actual instances exceed what's needed
-      # (Custom filter would check ECS container instance utilization)
-      # For now, flag ASGs with high minimum for manual review
+      # Minimum capacity of 3 or more instances
       - type: value
         key: 'MinSize'
         op: gte
@@ -33,28 +24,27 @@ policies:
       # ASG has been active for at least 14 days
       - type: value
         key: 'CreatedTime'
-        op: less-than
+        op: greater-than
         value_type: age
         value: 14
     actions:
       - type: tag
         key: leftsize-ecs-capacity-review
         value: 'check-for-idle-instances'
+    metadata:
+      category: cost-optimization
+      tier: free
 
   - name: leftsize-fargate-spot-eligible
     description: "Find ECS services using regular Fargate that could use Fargate Spot for 70% savings"
     resource: aws.ecs-service
     filters:
-      # Only active services
-      - type: value
-        key: 'status'
-        value: 'ACTIVE'
-      # Services using Fargate launch type (not EC2)
+      # Regular Fargate, either as launch type or as a capacity provider strategy
+      # without FARGATE_SPOT (describe_services returns camelCase keys)
       - or:
         - type: value
           key: 'launchType'
           value: 'FARGATE'
-        # Or using FARGATE capacity provider (but not SPOT)
         - and:
           - type: value
             key: 'capacityProviderStrategy[].capacityProvider'
@@ -65,21 +55,16 @@ policies:
               key: 'capacityProviderStrategy[].capacityProvider'
               op: contains
               value: 'FARGATE_SPOT'
-      # Exclude production services (unless tagged as Spot-eligible)
       - or:
-        # Non-production environments
         - type: value
-          key: 'tags'
-          value: present
+          key: 'tag:Environment'
+          value: absent
         - not:
           - type: value
             key: 'tag:Environment'
             op: in
+            value_type: normalize
             value: ['prod', 'production', 'prd']
-        # Or explicitly tagged as Spot-eligible
-        - type: value
-          key: 'tag:SpotEligible'
-          value: 'true'
       # Services with multiple tasks (better for handling interruptions)
       - type: value
         key: 'desiredCount'
@@ -88,13 +73,16 @@ policies:
       # Service has been running for at least 7 days
       - type: value
         key: 'createdAt'
-        op: less-than
+        op: greater-than
         value_type: age
         value: 7
     actions:
       - type: tag
         key: leftsize-fargate-spot-eligible
         value: 'review-for-spot-migration'
+    metadata:
+      category: cost-optimization
+      tier: free
 
   # ========================================
   # 🖥️ EC2 INSTANCES
@@ -115,27 +103,25 @@ policies:
       - type: metrics
         name: CPUUtilization
         namespace: AWS/EC2
-        dimensions:
-          InstanceId: instance-id
         op: less-than
         value: 5
-        percent-attr: Average
+        statistics: Average
         days: 7
       # Low network output (minimal activity)
       - type: metrics
         name: NetworkOut
         namespace: AWS/EC2
-        dimensions:
-          InstanceId: instance-id
         op: less-than
-        value: 1000000  # 1MB total over 7 days
+        value: 1073741824  # 1GB total over 7 days
         statistics: Sum
         days: 7
     actions:
-      - type: mark-for-op
-        op: stop
-        days: 3
-        tag: leftsize-inactive-ec2-stop
+      - type: tag
+        key: leftsize-inactive-ec2-stop
+        value: 'leftsize-flagged'
+    metadata:
+      category: cost-optimization
+      tier: free
 
   - name: leftsize-underutilized-ec2-instance
     description: "Find underutilized EC2 instances with low but non-zero CPU usage (right-sizing candidates)"
@@ -154,69 +140,35 @@ policies:
         - type: metrics
           name: CPUUtilization
           namespace: AWS/EC2
-          dimensions:
-            InstanceId: instance-id
           op: greater-than
           value: 10
-          percent-attr: Average
+          statistics: Average
           days: 14
         - type: metrics
           name: CPUUtilization
           namespace: AWS/EC2
-          dimensions:
-            InstanceId: instance-id
           op: less-than
           value: 40
-          percent-attr: Average
+          statistics: Average
           days: 14
-      # Exclude t2/t3/t4g burstable instances (they're designed for variable loads)
+      # Exclude burstable T-family instances (t2, t3, t3a, t4g, ...; designed for variable loads)
       - not:
         - type: value
           key: 'InstanceType'
           op: regex
-          value: '^(t2|t3|t4g)\.'
+          value: '^t[0-9][a-z]*\.'
       # Exclude instances already tagged as optimized
       - not:
         - type: value
           key: 'tag:RightSized'
           value: present
     actions:
-      - type: mark-for-op
-        op: tag
-        days: 7
-        tag: leftsize-underutilized-ec2-review
-
-  - name: leftsize-multi-az-nonprod-ec2
-    description: "Find non-production EC2 instances spread across multiple AZs (unnecessary HA)"
-    resource: aws.ec2
-    filters:
-      # Only running instances
-      - type: value
-        key: 'State.Name'
-        value: 'running'
-      # Non-production environments
-      - type: value
-        key: 'Tags'
-        value: present
-      - or:
-        - type: value
-          key: 'tag:Environment'
-          op: in
-          value: ['dev', 'development', 'test', 'testing', 'staging', 'qa', 'sandbox']
-        - type: value
-          key: 'tag:Env'
-          op: in
-          value: ['dev', 'development', 'test', 'testing', 'staging', 'qa', 'sandbox']
-      # Instance has been running for at least 7 days (avoid catching new deployments)
-      - type: instance-age
-        op: gte
-        days: 7
-    # Note: The policy will flag instances. Manual review needed to identify which AZs to consolidate.
-    actions:
-      - type: mark-for-op
-        op: tag
-        days: 14
-        tag: leftsize-multi-az-review
+      - type: tag
+        key: leftsize-underutilized-ec2-review
+        value: 'leftsize-flagged'
+    metadata:
+      category: cost-optimization
+      tier: free
 
   # ========================================
   # 💾 EBS VOLUMES
@@ -232,19 +184,16 @@ policies:
       # Volume is older than 7 days (avoid temporary detachments)
       - type: value
         key: 'CreateTime'
-        op: less-than
+        op: greater-than
         value_type: age
         value: 7
-      # Not a snapshot (those are handled separately)
-      - not:
-        - type: value
-          key: 'SnapshotId'
-          value: present
     actions:
-      - type: mark-for-op
-        op: delete
-        days: 30
-        tag: leftsize-unattached-ebs-delete
+      - type: tag
+        key: leftsize-unattached-ebs-delete
+        value: 'leftsize-flagged'
+    metadata:
+      category: cost-optimization
+      tier: free
 
   # ========================================
   # 🌐 ELASTIC IPs
@@ -258,10 +207,12 @@ policies:
         key: 'AssociationId'
         value: absent
     actions:
-      - type: mark-for-op
-        op: release
-        days: 7
-        tag: leftsize-unused-eip-release
+      - type: tag
+        key: leftsize-unused-eip-release
+        value: 'leftsize-flagged'
+    metadata:
+      category: cost-optimization
+      tier: free
 
   # ========================================
   # 🗄️ RDS INSTANCES
@@ -270,6 +221,11 @@ policies:
     description: "Find RDS instances with low connection and CPU utilization"
     resource: aws.rds
     filters:
+      # aws.rds also returns DocumentDB and Neptune instances; this advice is for RDS/Aurora only
+      - type: value
+        key: 'Engine'
+        op: not-in
+        value: ['docdb', 'neptune']
       # Only check available (running) instances
       - type: value
         key: 'DBInstanceStatus'
@@ -280,21 +236,23 @@ policies:
         namespace: AWS/RDS
         op: less-than
         value: 10
-        percent-attr: Average
+        statistics: Average
         days: 7
-      # Low database connections (≤2 average over 7 days)
+      # Low database connections (≤1 average over 7 days)
       - type: metrics
         name: DatabaseConnections
         namespace: AWS/RDS
         op: less-than
-        value: 2
+        value: 1
         statistics: Average
         days: 7
     actions:
-      - type: mark-for-op
-        op: stop
-        days: 7
-        tag: leftsize-idle-rds-stop
+      - type: tag
+        key: leftsize-idle-rds-stop
+        value: 'leftsize-flagged'
+    metadata:
+      category: cost-optimization
+      tier: free
 
   # ========================================
   # 🔄 LOAD BALANCERS
@@ -310,23 +268,29 @@ policies:
       # Load balancer is older than 3 days
       - type: value
         key: 'CreatedTime'
-        op: less-than
+        op: greater-than
         value_type: age
         value: 3
     actions:
-      - type: mark-for-op
-        op: delete
-        days: 14
-        tag: leftsize-unused-elb-delete
+      - type: tag
+        key: leftsize-unused-elb-delete
+        value: 'leftsize-flagged'
+    metadata:
+      category: cost-optimization
+      tier: free
 
   - name: leftsize-unused-alb
     description: "Find Application Load Balancers with no active target groups"
     resource: aws.app-elb
     filters:
+      # aws.app-elb also returns Network and Gateway Load Balancers
+      - type: value
+        key: Type
+        value: application
       # Load balancer is older than 3 days
       - type: value
         key: 'CreatedTime'
-        op: less-than
+        op: greater-than
         value_type: age
         value: 3
       # Very low request count (effectively unused)
@@ -337,18 +301,22 @@ policies:
         value: 10
         statistics: Sum
         days: 7
+        # ALBs publish no RequestCount datapoints while there is no traffic
+        missing-value: 0
     actions:
-      - type: mark-for-op
-        op: delete
-        days: 14
-        tag: leftsize-unused-alb-delete
+      - type: tag
+        key: leftsize-unused-alb-delete
+        value: 'leftsize-flagged'
+    metadata:
+      category: cost-optimization
+      tier: free
 
   # ========================================
   # 💰 COST OPTIMIZATION - Advanced Rules
   # ========================================
 
   - name: leftsize-orphaned-ebs-snapshots
-    description: "Find EBS snapshots older than 30 days that should be reviewed for cleanup"
+    description: "Find EBS snapshots older than 30 days whose source volume no longer exists"
     resource: aws.ebs-snapshot
     filters:
       # Snapshot is older than 30 days
@@ -359,14 +327,35 @@ policies:
       - type: value
         key: 'OwnerId'
         value: present
-      # Note: VolumeId is always retained by AWS even after volume deletion,
-      # so we cannot reliably detect true orphans via filters alone.
-      # Template instructs users to verify source volume before deleting.
+      # Not backing an AMI, launch configuration or ASG launch template: AWS
+      # refuses to delete those ("snapshot is currently in use by ami-...").
+      - type: unused
+        value: true
+      # Not managed by AWS Backup or Data Lifecycle Manager; deleting those by
+      # hand breaks recovery points or fights the lifecycle policy.
+      - not:
+          - type: value
+            key: 'Description'
+            op: glob
+            value: 'This snapshot is created by the AWS Backup service*'
+      - type: value
+        key: 'tag:aws:backup:source-resource'
+        value: absent
+      - type: value
+        key: 'tag:aws:dlm:lifecycle-policy-id'
+        value: absent
+      # Source volume no longer exists (looked up via the related EBS volume;
+      # copied snapshots carry a placeholder VolumeId and count as orphaned).
+      - type: volume
+        key: VolumeId
+        value: absent
     actions:
-      - type: mark-for-op
-        op: delete
-        days: 14
-        tag: leftsize-orphaned-snapshot-delete
+      - type: tag
+        key: leftsize-orphaned-snapshot-delete
+        value: 'leftsize-flagged'
+    metadata:
+      category: cost-optimization
+      tier: free
 
   - name: leftsize-ec2-outdated-generation
     description: "Find EC2 instances on older generations (4th gen or earlier) - 10-40% savings available"
@@ -386,33 +375,30 @@ policies:
         op: gte
         days: 7
     actions:
-      - type: mark-for-op
-        op: tag
-        days: 7
-        tag: leftsize-outdated-generation-review
+      - type: tag
+        key: leftsize-outdated-generation-review
+        value: 'leftsize-flagged'
+    metadata:
+      category: cost-optimization
+      tier: free
 
   - name: leftsize-ec2-scheduled-shutdown-missing
-    description: "Find non-production EC2 instances running 24/7 without scheduled shutdown (30-70% savings)"
+    description: |
+      Find non-production EC2 instances that have run for 7+ days without a Schedule, AutoStop,
+      AutoStopStart or StopSchedule tag.
+
+      Non-production is decided per resource by classify_environment in run.py (after
+      Custodian): environment tags on the resource or its resource group, then words
+      in the resource or resource group name (acc, test, dev, uat, staging, ...), then
+      a resource group suffix such as -A or -T, then the AWS account name/alias or Azure
+      subscription name/tags (one account per environment). Any production signal wins;
+      resources without positive non-production evidence are never reported.
     resource: aws.ec2
     filters:
       # Only running instances
       - type: value
         key: 'State.Name'
         value: 'running'
-      # Non-production environments based on tags
-      - or:
-        - type: value
-          key: 'tag:Environment'
-          op: in
-          value: ['dev', 'development', 'test', 'testing', 'staging', 'qa', 'sandbox']
-        - type: value
-          key: 'tag:Env'
-          op: in
-          value: ['dev', 'development', 'test', 'testing', 'staging', 'qa', 'sandbox']
-        - type: value
-          key: 'tag:environment'
-          op: in
-          value: ['dev', 'development', 'test', 'testing', 'staging', 'qa', 'sandbox']
       # Not already tagged for scheduling
       - not:
         - or:
@@ -423,6 +409,9 @@ policies:
             key: 'tag:AutoStop'
             value: present
           - type: value
+            key: 'tag:AutoStopStart'
+            value: present
+          - type: value
             key: 'tag:StopSchedule'
             value: present
       # Instance has been running for at least 7 days
@@ -430,28 +419,12 @@ policies:
         op: gte
         days: 7
     actions:
-      - type: mark-for-op
-        op: tag
-        days: 7
-        tag: leftsize-schedule-review
-
-  - name: leftsize-s3-intelligent-tiering-missing
-    description: "Find S3 buckets not using Intelligent-Tiering (40-70% savings on infrequent data)"
-    resource: aws.s3
-    filters:
-      # Bucket exists
-      - type: value
-        key: 'Name'
-        value: present
-      # No intelligent-tiering configuration on this bucket
-      - type: intelligent-tiering
-        count: 0
-        count_op: eq
-    actions:
-      - type: mark-for-op
-        op: tag
-        days: 7
-        tag: leftsize-intelligent-tiering-review
+      - type: tag
+        key: leftsize-schedule-review
+        value: 'leftsize-flagged'
+    metadata:
+      category: cost-optimization
+      tier: free
 
   - name: leftsize-s3-missing-bucket-key
     description: "Find S3 buckets using SSE-KMS without Bucket Key enabled (reduces KMS API costs by 99%)"
@@ -464,10 +437,12 @@ policies:
       - type: bucket-encryption
         bucket_key_enabled: false
     actions:
-      - type: mark-for-op
-        op: tag
-        days: 7
-        tag: leftsize-bucket-key-review
+      - type: tag
+        key: leftsize-bucket-key-review
+        value: 'leftsize-flagged'
+    metadata:
+      category: cost-optimization
+      tier: free
 
   - name: leftsize-s3-missing-lifecycle-policy
     description: "Find S3 buckets without lifecycle policies (30-70% storage savings possible)"
@@ -477,22 +452,23 @@ policies:
       - type: value
         key: 'Name'
         value: present
-      # No lifecycle configuration - check if Lifecycle key is absent/empty
-      - not:
-        - type: value
-          key: 'Lifecycle.Rules'
-          value: present
+      # No enabled lifecycle rules (c7n sets Lifecycle to None when the bucket has none)
+      - type: value
+        key: "Lifecycle.Rules[?Status=='Enabled']"
+        value: empty
       # Bucket is older than 30 days (established bucket)
       - type: value
         key: 'CreationDate'
-        op: less-than
+        op: greater-than
         value_type: age
         value: 30
     actions:
-      - type: mark-for-op
-        op: tag
-        days: 14
-        tag: leftsize-lifecycle-policy-review
+      - type: tag
+        key: leftsize-lifecycle-policy-review
+        value: 'leftsize-flagged'
+    metadata:
+      category: cost-optimization
+      tier: free
 
   - name: leftsize-gp2-to-gp3-migration
     description: "Find EBS volumes still using gp2 - migrate to gp3 for 20% savings and better performance"
@@ -509,55 +485,38 @@ policies:
       # Volume is older than 7 days
       - type: value
         key: 'CreateTime'
-        op: less-than
+        op: greater-than
         value_type: age
         value: 7
     actions:
-      - type: mark-for-op
-        op: tag
-        days: 7
-        tag: leftsize-gp3-migration-review
+      - type: tag
+        key: leftsize-gp3-migration-review
+        value: 'leftsize-flagged'
+    metadata:
+      category: cost-optimization
+      tier: free
 
   # ========================================
   # 💰 COST OPTIMIZATION - Batch 2
   # ========================================
 
-  - name: leftsize-rds-outdated-version
-    description: "Find RDS instances on MySQL 5.7/PostgreSQL 11 triggering Extended Support charges"
-    resource: aws.rds
-    filters:
-      # Only available (running) instances
-      - type: value
-        key: 'DBInstanceStatus'
-        value: 'available'
-      # MySQL 5.7 or PostgreSQL 11 (Extended Support versions)
-      - or:
-        - and:
-          - type: value
-            key: 'Engine'
-            value: 'mysql'
-          - type: value
-            key: 'EngineVersion'
-            op: regex
-            value: '^5\.7\.'
-        - and:
-          - type: value
-            key: 'Engine'
-            value: 'postgres'
-          - type: value
-            key: 'EngineVersion'
-            op: regex
-            value: '^11\.'
-    actions:
-      - type: mark-for-op
-        op: tag
-        days: 14
-        tag: leftsize-rds-version-upgrade
-
   - name: leftsize-rds-multiaz-nonprod
-    description: "Find non-production RDS instances with unnecessary Multi-AZ (2x cost)"
+    description: |
+      Find non-production RDS instances with Multi-AZ enabled (roughly double the instance cost).
+
+      Non-production is decided per resource by classify_environment in run.py (after
+      Custodian): environment tags on the resource or its resource group, then words
+      in the resource or resource group name (acc, test, dev, uat, staging, ...), then
+      a resource group suffix such as -A or -T, then the AWS account name/alias or Azure
+      subscription name/tags (one account per environment). Any production signal wins;
+      resources without positive non-production evidence are never reported.
     resource: aws.rds
     filters:
+      # aws.rds also returns DocumentDB and Neptune instances; this advice is for RDS/Aurora only
+      - type: value
+        key: 'Engine'
+        op: not-in
+        value: ['docdb', 'neptune']
       # Only available (running) instances
       - type: value
         key: 'DBInstanceStatus'
@@ -566,30 +525,13 @@ policies:
       - type: value
         key: 'MultiAZ'
         value: true
-      # Non-production environments based on tags
-      - or:
-        - type: value
-          key: 'tag:Environment'
-          op: in
-          value: ['dev', 'development', 'test', 'testing', 'staging', 'qa', 'sandbox']
-        - type: value
-          key: 'tag:Env'
-          op: in
-          value: ['dev', 'development', 'test', 'testing', 'staging', 'qa', 'sandbox']
-        - type: value
-          key: 'tag:environment'
-          op: in
-          value: ['dev', 'development', 'test', 'testing', 'staging', 'qa', 'sandbox']
-        # Or DB instance identifier contains non-prod keywords
-        - type: value
-          key: 'DBInstanceIdentifier'
-          op: regex
-          value: '(dev|test|staging|qa|sandbox)'
     actions:
-      - type: mark-for-op
-        op: tag
-        days: 7
-        tag: leftsize-multiaz-review
+      - type: tag
+        key: leftsize-multiaz-review
+        value: 'leftsize-flagged'
+    metadata:
+      category: cost-optimization
+      tier: free
 
   - name: leftsize-rds-non-graviton
     description: "Find RDS instances using x86 instead of Graviton (20-40% savings)"
@@ -616,15 +558,22 @@ policies:
         op: regex
         value: 'db\.(m[56]i?|r[56]i?|t3)\.'
     actions:
-      - type: mark-for-op
-        op: tag
-        days: 14
-        tag: leftsize-graviton-review
+      - type: tag
+        key: leftsize-graviton-review
+        value: 'leftsize-flagged'
+    metadata:
+      category: cost-optimization
+      tier: free
 
   - name: leftsize-rds-excessive-backup-retention
     description: "Find non-production RDS instances with backup retention exceeding 14 days"
     resource: aws.rds
     filters:
+      # aws.rds also returns DocumentDB and Neptune instances; this advice is for RDS/Aurora only
+      - type: value
+        key: 'Engine'
+        op: not-in
+        value: ['docdb', 'neptune']
       # Only available (running) instances
       - type: value
         key: 'DBInstanceStatus'
@@ -639,30 +588,41 @@ policies:
         - type: value
           key: 'tag:Environment'
           op: in
+          value_type: normalize
           value: ['dev', 'development', 'test', 'testing', 'staging', 'qa', 'sandbox']
         - type: value
           key: 'tag:Env'
           op: in
+          value_type: normalize
           value: ['dev', 'development', 'test', 'testing', 'staging', 'qa', 'sandbox']
         - type: value
           key: 'tag:environment'
           op: in
+          value_type: normalize
           value: ['dev', 'development', 'test', 'testing', 'staging', 'qa', 'sandbox']
         # Or DB instance identifier contains non-prod keywords
         - type: value
           key: 'DBInstanceIdentifier'
           op: regex
-          value: '(dev|test|staging|qa|sandbox)'
+          # c7n uses re.match (anchored at the start, case-insensitive)
+          value: '.*(dev|test|staging|qa|sandbox)'
     actions:
-      - type: mark-for-op
-        op: tag
-        days: 7
-        tag: leftsize-backup-retention-review
+      - type: tag
+        key: leftsize-backup-retention-review
+        value: 'leftsize-flagged'
+    metadata:
+      category: cost-optimization
+      tier: free
 
   - name: leftsize-rds-suboptimal-storage-type
     description: "Find RDS instances using io1/io2 when gp3 would provide sufficient IOPS at lower cost"
     resource: aws.rds
     filters:
+      # aws.rds also returns DocumentDB and Neptune instances; this advice is for RDS/Aurora only
+      - type: value
+        key: 'Engine'
+        op: not-in
+        value: ['docdb', 'neptune']
       # Only available (running) instances
       - type: value
         key: 'DBInstanceStatus'
@@ -680,14 +640,16 @@ policies:
       # Instance has been running for at least 14 days
       - type: value
         key: 'InstanceCreateTime'
-        op: less-than
+        op: greater-than
         value_type: age
         value: 14
     actions:
-      - type: mark-for-op
-        op: tag
-        days: 14
-        tag: leftsize-rds-storage-review
+      - type: tag
+        key: leftsize-rds-storage-review
+        value: 'leftsize-flagged'
+    metadata:
+      category: cost-optimization
+      tier: free
 
   - name: leftsize-lambda-x86-architecture
     description: "Find Lambda functions using x86 instead of ARM (20% savings)"
@@ -711,17 +673,17 @@ policies:
       - type: metrics
         name: Invocations
         namespace: AWS/Lambda
-        dimensions:
-          FunctionName: Name
         op: greater-than
         value: 0
         statistics: Sum
         days: 7
     actions:
-      - type: mark-for-op
-        op: tag
-        days: 7
-        tag: leftsize-lambda-arm-review
+      - type: tag
+        key: leftsize-lambda-arm-review
+        value: 'leftsize-flagged'
+    metadata:
+      category: cost-optimization
+      tier: free
 
   - name: leftsize-inactive-nat-gateway
     description: "Find NAT Gateways with no traffic (pure waste)"
@@ -731,27 +693,48 @@ policies:
       - type: value
         key: 'State'
         value: 'available'
-      # No outbound traffic in 7 days
-      - type: metrics
-        name: BytesOutToDestination
-        namespace: AWS/NATGateway
-        dimensions:
-          NatGatewayId: NatGatewayId
-        op: equal
-        value: 0
-        statistics: Sum
-        days: 7
       # Gateway is older than 7 days
       - type: value
         key: 'CreateTime'
-        op: less-than
+        op: greater-than
         value_type: age
         value: 7
+      # No outbound traffic in 7 days: the Sum over the whole window is 0
+      - or:
+          # Zonal gateways (AvailabilityMode zonal, or absent on older API answers)
+          # publish one series with dimension [NatGatewayId]
+          - and:
+              - type: value
+                key: 'AvailabilityMode'
+                op: ne
+                value: 'regional'
+              - type: metrics
+                name: BytesOutToDestination
+                namespace: AWS/NATGateway
+                op: equal
+                value: 0
+                statistics: Sum
+                days: 7
+                missing-value: 0
+          # Regional gateways publish per Availability Zone ([NatGatewayId,
+          # AvailabilityZone]); per the AWS docs only zonal gateways use NatGatewayId
+          # alone, so the metrics filter above would see no data and report 0.
+          # Sum all of the gateway's series instead.
+          # https://docs.aws.amazon.com/vpc/latest/userguide/metrics-dimensions-nat-gateway.html
+          - and:
+              - type: value
+                key: 'AvailabilityMode'
+                value: 'regional'
+              - type: nat-gateway-no-traffic
+                metric: BytesOutToDestination
+                days: 7
     actions:
-      - type: mark-for-op
-        op: delete
-        days: 14
-        tag: leftsize-inactive-nat-delete
+      - type: tag
+        key: leftsize-inactive-nat-delete
+        value: 'leftsize-flagged'
+    metadata:
+      category: cost-optimization
+      tier: free
 
   - name: leftsize-ebs-delete-on-termination-disabled
     description: "Find EBS volumes with DeleteOnTermination disabled that will orphan"
@@ -771,10 +754,12 @@ policies:
         op: gte
         days: 7
     actions:
-      - type: mark-for-op
-        op: tag
-        days: 7
-        tag: leftsize-delete-on-termination-review
+      - type: tag
+        key: leftsize-delete-on-termination-review
+        value: 'leftsize-flagged'
+    metadata:
+      category: cost-optimization
+      tier: free
 
   - name: leftsize-ebs-attached-to-stopped-ec2
     description: "Find EBS volumes attached to stopped EC2 instances (still incurring full storage costs)"
@@ -795,14 +780,16 @@ policies:
       # Volume has been attached to stopped instance for at least 7 days
       - type: value
         key: 'CreateTime'
-        op: less-than
+        op: greater-than
         value_type: age
         value: 7
     actions:
-      - type: mark-for-op
-        op: tag
-        days: 7
-        tag: leftsize-stopped-instance-storage-review
+      - type: tag
+        key: leftsize-stopped-instance-storage-review
+        value: 'leftsize-flagged'
+    metadata:
+      category: cost-optimization
+      tier: free
 
   - name: leftsize-ec2-non-graviton
     description: "Find EC2 instances not using Graviton processors (20-40% cost savings available)"
@@ -829,10 +816,12 @@ policies:
           op: regex
           value: '^(m[67]g|c[67]g|r[67]g|t4g)\.'
     actions:
-      - type: mark-for-op
-        op: tag
-        days: 14
-        tag: leftsize-graviton-migration-review
+      - type: tag
+        key: leftsize-graviton-migration-review
+        value: 'leftsize-flagged'
+    metadata:
+      category: cost-optimization
+      tier: free
 
   - name: leftsize-io1-to-io2-migration
     description: "Find EBS volumes using io1 - migrate to io2 for better durability at the same price"
@@ -849,14 +838,16 @@ policies:
       # Volume is older than 7 days
       - type: value
         key: 'CreateTime'
-        op: less-than
+        op: greater-than
         value_type: age
         value: 7
     actions:
-      - type: mark-for-op
-        op: tag
-        days: 7
-        tag: leftsize-io2-migration-review
+      - type: tag
+        key: leftsize-io2-migration-review
+        value: 'leftsize-flagged'
+    metadata:
+      category: cost-optimization
+      tier: free
 
   # ========================================
   # 💰 COST OPTIMIZATION - PointFive Inspired
@@ -883,14 +874,17 @@ policies:
         - type: value
           key: 'tag:Environment'
           op: in
+          value_type: normalize
           value: ['dev', 'development', 'test', 'testing', 'staging', 'qa', 'sandbox']
         - type: value
           key: 'tag:Env'
           op: in
+          value_type: normalize
           value: ['dev', 'development', 'test', 'testing', 'staging', 'qa', 'sandbox']
         - type: value
           key: 'tag:environment'
           op: in
+          value_type: normalize
           value: ['dev', 'development', 'test', 'testing', 'staging', 'qa', 'sandbox']
       # Instance has been running for at least 7 days (established workload)
       - type: instance-age
@@ -902,10 +896,12 @@ policies:
           key: 'tag:SpotIneligible'
           value: present
     actions:
-      - type: mark-for-op
-        op: tag
-        days: 7
-        tag: leftsize-spot-eligible-review
+      - type: tag
+        key: leftsize-spot-eligible-review
+        value: 'leftsize-flagged'
+    metadata:
+      category: cost-optimization
+      tier: free
 
   - name: leftsize-s3-incomplete-multipart-uploads
     description: "Find S3 buckets without lifecycle rule to abort incomplete multipart uploads"
@@ -915,29 +911,24 @@ policies:
       - type: value
         key: 'Name'
         value: present
-      # No lifecycle rule for incomplete multipart uploads
-      # We check if AbortIncompleteMultipartUpload is absent in all rules
-      - or:
-        # No lifecycle rules at all
-        - not:
-          - type: value
-            key: 'Lifecycle.Rules'
-            value: present
-        # Or lifecycle rules exist but none have AbortIncompleteMultipartUpload
-        - type: value
-          key: 'Lifecycle.Rules[].AbortIncompleteMultipartUpload'
-          value: absent
+      # No enabled lifecycle rule aborts incomplete multipart uploads. The projection
+      # is None without a lifecycle config and [] when no rule has the action.
+      - type: value
+        key: "Lifecycle.Rules[?Status=='Enabled'].AbortIncompleteMultipartUpload"
+        value: empty
       # Bucket is older than 30 days
       - type: value
         key: 'CreationDate'
-        op: less-than
+        op: greater-than
         value_type: age
         value: 30
     actions:
-      - type: mark-for-op
-        op: tag
-        days: 14
-        tag: leftsize-multipart-cleanup-review
+      - type: tag
+        key: leftsize-multipart-cleanup-review
+        value: 'leftsize-flagged'
+    metadata:
+      category: cost-optimization
+      tier: free
 
   - name: leftsize-s3-non-current-versions
     description: "Find versioned S3 buckets without lifecycle rule to expire old versions"
@@ -947,28 +938,24 @@ policies:
       - type: value
         key: 'Versioning.Status'
         value: 'Enabled'
-      # No lifecycle rule for non-current version expiration
-      - or:
-        # No lifecycle rules at all
-        - not:
-          - type: value
-            key: 'Lifecycle.Rules'
-            value: present
-        # Or lifecycle rules exist but none have NoncurrentVersionExpiration
-        - type: value
-          key: 'Lifecycle.Rules[].NoncurrentVersionExpiration'
-          value: absent
+      # No enabled lifecycle rule expires noncurrent versions. The projection is
+      # None without a lifecycle config and [] when no rule has the action.
+      - type: value
+        key: "Lifecycle.Rules[?Status=='Enabled'].NoncurrentVersionExpiration"
+        value: empty
       # Bucket is older than 30 days
       - type: value
         key: 'CreationDate'
-        op: less-than
+        op: greater-than
         value_type: age
         value: 30
     actions:
-      - type: mark-for-op
-        op: tag
-        days: 14
-        tag: leftsize-version-cleanup-review
+      - type: tag
+        key: leftsize-version-cleanup-review
+        value: 'leftsize-flagged'
+    metadata:
+      category: cost-optimization
+      tier: free
 
   - name: leftsize-missing-vpc-endpoint-s3
     description: "Find VPCs without S3 Gateway Endpoint (causes unnecessary data transfer costs)"
@@ -982,6 +969,10 @@ policies:
       - type: value
         key: 'IsDefault'
         value: false
+      # VPC routes traffic through a NAT gateway (S3 traffic then pays NAT data processing)
+      - type: nat-gateway
+        key: State
+        value: available
       # No S3 Gateway endpoint configured
       - not:
         - type: vpc-endpoint
@@ -989,27 +980,42 @@ policies:
           op: regex
           value: '.*\.s3$'
     actions:
-      - type: mark-for-op
-        op: tag
-        days: 14
-        tag: leftsize-s3-endpoint-review
+      - type: tag
+        key: leftsize-s3-endpoint-review
+        value: 'leftsize-flagged'
+    metadata:
+      category: cost-optimization
+      tier: free
 
   - name: leftsize-rds-auto-restart-pending
     description: "Find stopped RDS instances approaching 7-day auto-restart limit"
     resource: aws.rds
     filters:
+      # aws.rds also returns DocumentDB and Neptune instances; this advice is for RDS/Aurora only
+      - type: value
+        key: 'Engine'
+        op: not-in
+        value: ['docdb', 'neptune']
       # Instance is stopped
       - type: value
         key: 'DBInstanceStatus'
         value: 'stopped'
-      # RDS auto-restarts after 7 days. Flag instances stopped for 5+ days
-      # Note: We check instance creation time as a proxy (actual stop time not directly available)
-      # This will catch instances that have been stopped long enough to be at risk
+      # No database connections in the last 5 days (confirms truly idle, not just temporarily stopped)
+      - type: metrics
+        name: DatabaseConnections
+        namespace: AWS/RDS
+        statistics: Sum
+        days: 5
+        value: 1
+        op: less-than
+        missing-value: 0
     actions:
-      - type: mark-for-op
-        op: tag
-        days: 1
-        tag: leftsize-rds-auto-restart-warning
+      - type: tag
+        key: leftsize-rds-auto-restart-warning
+        value: 'leftsize-flagged'
+    metadata:
+      category: cost-optimization
+      tier: free
 
   - name: leftsize-orphaned-rds-snapshots
     description: "Find manual RDS snapshots where the source database no longer exists"
@@ -1019,20 +1025,25 @@ policies:
       - type: value
         key: 'SnapshotType'
         value: 'manual'
+      # Snapshot is available
+      - type: value
+        key: 'Status'
+        value: 'available'
       # Snapshot is older than 30 days
       - type: age
         days: 30
-        op: gte
-      # Source database no longer exists
+        op: greater-than
+      # Source DB instance no longer exists (related lookup on DBInstanceIdentifier)
       - type: instance
-        value: 0
-        value_type: resource_count
-        op: eq
+        key: DBInstanceIdentifier
+        value: absent
     actions:
-      - type: mark-for-op
-        op: delete
-        days: 14
-        tag: leftsize-orphaned-rds-snapshot-delete
+      - type: tag
+        key: leftsize-orphaned-rds-snapshot-delete
+        value: 'leftsize-flagged'
+    metadata:
+      category: cost-optimization
+      tier: free
 
   # ========================================
   # 🐳 CONTAINER REGISTRY OPTIMIZATION
@@ -1054,7 +1065,7 @@ policies:
     metadata:
       category: cost-optimization
       severity: medium
-      tier: pro
+      tier: free
 
   # ========================================
   # 📝 LOG & OBSERVABILITY OPTIMIZATION
@@ -1077,7 +1088,7 @@ policies:
     metadata:
       category: cost-optimization
       severity: medium
-      tier: pro
+      tier: free
 
   # ========================================
   # 🔐 SECRETS & CREDENTIALS OPTIMIZATION
@@ -1093,16 +1104,27 @@ policies:
       Unused secrets are also a security risk and should be reviewed.
     resource: aws.secrets-manager
     filters:
-      # Secret has not been accessed in 90 days
-      - type: value
-        key: LastAccessedDate
-        value_type: age
-        op: greater-than
-        value: 90
+      # Secret has not been accessed in 90 days, or was never accessed and is
+      # older than 90 days (LastAccessedDate is missing until the first access)
+      - or:
+        - type: value
+          key: LastAccessedDate
+          value_type: age
+          op: greater-than
+          value: 90
+        - and:
+          - type: value
+            key: LastAccessedDate
+            value: absent
+          - type: value
+            key: CreatedDate
+            value_type: age
+            op: greater-than
+            value: 90
     metadata:
       category: cost-optimization
       severity: low
-      tier: pro
+      tier: free
 
   # ========================================
   # 💰 COST OPTIMIZATION - Phase 2
@@ -1129,14 +1151,16 @@ policies:
       # Volume is older than 7 days (avoid catching new provisioning)
       - type: value
         key: 'CreateTime'
-        op: less-than
+        op: greater-than
         value_type: age
         value: 7
     actions:
-      - type: mark-for-op
-        op: tag
-        days: 7
-        tag: leftsize-io1-io2-gp3-migration-review
+      - type: tag
+        key: leftsize-io1-io2-gp3-migration-review
+        value: 'leftsize-flagged'
+    metadata:
+      category: cost-optimization
+      tier: free
 
   # ========================================
   # 💰 COST OPTIMIZATION - Phase 3 (Zombie Resources)
@@ -1150,8 +1174,6 @@ policies:
       - type: metrics
         name: Invocations
         namespace: AWS/Lambda
-        dimensions:
-          FunctionName: Name
         op: equal
         value: 0
         statistics: Sum
@@ -1160,13 +1182,13 @@ policies:
       # Function is older than 30 days (avoid catching newly deployed functions)
       - type: value
         key: 'LastModified'
-        op: less-than
+        op: greater-than
         value_type: age
         value: 30
     metadata:
       category: cost-optimization
       severity: low
-      tier: pro
+      tier: free
 
   - name: leftsize-idle-dynamodb-table
     description: "Find DynamoDB tables with zero read and write activity in 30 days"
@@ -1176,8 +1198,6 @@ policies:
       - type: metrics
         name: ConsumedReadCapacityUnits
         namespace: AWS/DynamoDB
-        dimensions:
-          TableName: TableName
         op: equal
         value: 0
         statistics: Sum
@@ -1187,8 +1207,6 @@ policies:
       - type: metrics
         name: ConsumedWriteCapacityUnits
         namespace: AWS/DynamoDB
-        dimensions:
-          TableName: TableName
         op: equal
         value: 0
         statistics: Sum
@@ -1197,62 +1215,77 @@ policies:
       # Table is older than 30 days
       - type: value
         key: 'CreationDateTime'
-        op: less-than
+        op: greater-than
         value_type: age
         value: 30
     metadata:
       category: cost-optimization
       severity: medium
-      tier: pro
+      tier: free
 
   - name: leftsize-idle-elasticache-cluster
     description: "Find ElastiCache clusters with zero connections in 14 days"
     resource: aws.cache-cluster
     filters:
-      # Zero current connections over 14 days
+      # No client connections over 14 days beyond ElastiCache's own monitoring,
+      # which holds 4-6 connections on Redis/Valkey and 2-3 on Memcached, so a
+      # peak of 0 never happens on a running node.
       - type: metrics
         name: CurrConnections
         namespace: AWS/ElastiCache
+        # c7n adds CacheClusterId; ElastiCache publishes metrics per node, so the node id
+        # is required too (Redis/Valkey cache clusters have one node, 0001).
         dimensions:
-          CacheClusterId: CacheClusterId
-        op: equal
-        value: 0
+          CacheNodeId: '0001'
+        op: lte
+        value: 6
         statistics: Maximum
         days: 14
         missing-value: 0
       # Cluster is older than 14 days
       - type: value
         key: 'CacheClusterCreateTime'
-        op: less-than
+        op: greater-than
         value_type: age
         value: 14
     metadata:
       category: cost-optimization
       severity: medium
-      tier: pro
+      tier: free
 
   # ========================================
   # 💰 COST OPTIMIZATION - Batch 3 (New Rules)
   # ========================================
 
-  # A1 - Inactive EKS clusters with no nodegroups
-  # Detects EKS clusters with no attached nodegroups consuming $73/mo in control plane costs
+  # A1 - EKS clusters with no compute: control plane billed with nothing to run workloads on
   - name: leftsize-inactive-eks-cluster
-    description: "Find active EKS clusters with no nodegroups attached (control plane costs with zero workloads)"
+    description: |
+      Find active EKS clusters (older than 7 days) with no compute: no managed node
+      groups, no Fargate profiles and no running EC2 instances tagged for the cluster
+      (covers self-managed node groups and Karpenter). EKS Auto Mode clusters are skipped.
+
+      DescribeCluster has no node information, so the compute check runs in run.py
+      after Custodian (POLICY_POST_FILTERS): read-only ListNodegroups, ListFargateProfiles
+      and DescribeInstances calls. A cluster whose check fails is not reported.
     resource: aws.eks
     filters:
-      # Cluster is active
       - type: value
         key: status
         value: ACTIVE
-      # No nodegroups attached
+      # Skip new clusters whose nodes may still be provisioning
       - type: value
-        key: 'nodegroups'
-        value: empty
-    actions:
-      - type: tag
-        key: leftsize-inactive-eks
-        value: 'no-nodegroups-review'
+        key: createdAt
+        value_type: age
+        op: greater-than
+        value: 7
+      # EKS Auto Mode manages its own nodes
+      - not:
+          - type: value
+            key: 'computeConfig.enabled'
+            value: true
+    metadata:
+      category: cost-optimization
+      tier: free
 
   # A3 - RDS read replicas with no read load
   # Detects read replicas with no database connections consuming full instance + storage costs
@@ -1260,6 +1293,11 @@ policies:
     description: "Find RDS read replicas with no read load (zero connections in 14 days)"
     resource: aws.rds
     filters:
+      # aws.rds also returns DocumentDB and Neptune instances; this advice is for RDS/Aurora only
+      - type: value
+        key: 'Engine'
+        op: not-in
+        value: ['docdb', 'neptune']
       # Instance is available
       - type: value
         key: DBInstanceStatus
@@ -1272,6 +1310,7 @@ policies:
       # No database connections in 14 days
       - type: metrics
         name: DatabaseConnections
+        namespace: AWS/RDS
         statistics: Maximum
         days: 14
         value: 1
@@ -1280,6 +1319,9 @@ policies:
       - type: tag
         key: leftsize-inactive-replica
         value: 'no-read-load-review'
+    metadata:
+      category: cost-optimization
+      tier: free
 
   # A4 - Inactive EFS filesystems with no IO
   # Detects EFS filesystems with no client connections over 14 days
@@ -1303,6 +1345,9 @@ policies:
       - type: tag
         key: leftsize-inactive-efs
         value: 'no-io-review'
+    metadata:
+      category: cost-optimization
+      tier: free
 
   # A5 - Network Load Balancers with no active flows
   # Detects NLBs with zero traffic consuming $16-20/mo fixed + LCU costs
@@ -1331,6 +1376,9 @@ policies:
       - type: tag
         key: leftsize-inactive-nlb
         value: 'no-traffic-review'
+    metadata:
+      category: cost-optimization
+      tier: free
 
   # A8 - Inactive VPC endpoints (interface type)
   # Detects interface VPC endpoints with no traffic ($7.30/mo/AZ waste)
@@ -1346,20 +1394,22 @@ policies:
       - type: value
         key: State
         value: available
-      # No packets dropped metric as proxy for zero traffic
-      # Note: PacketsDropped is one signal; missing-value: 0 ensures endpoints with zero metrics emitted still match
+      # No traffic through the endpoint in 14 days
       - type: metrics
-        name: PacketsDropped
+        name: BytesProcessed
         namespace: AWS/PrivateLinkEndpoints
         statistics: Sum
         days: 14
         value: 0
-        op: eq
+        op: equal
         missing-value: 0
     actions:
       - type: tag
         key: leftsize-inactive-vpc-endpoint
         value: 'no-traffic-review'
+    metadata:
+      category: cost-optimization
+      tier: free
 
   # A12 - Lambda functions with oversized memory and low invocation
   # Detects functions with >1024MB memory but low usage (likely over-provisioned)
@@ -1384,6 +1434,9 @@ policies:
       - type: tag
         key: leftsize-lambda-oversized
         value: 'rightsizing-candidate'
+    metadata:
+      category: cost-optimization
+      tier: free
 
   # A18 - ElastiCache clusters with low CPU utilization
   # Detects Redis/Memcached clusters with low CPU over 14 days (rightsizing candidates)
@@ -1398,6 +1451,11 @@ policies:
       # Low CPU utilization
       - type: metrics
         name: CPUUtilization
+        namespace: AWS/ElastiCache
+        # c7n adds CacheClusterId; ElastiCache publishes metrics per node, so the node id
+        # is required too (Redis/Valkey cache clusters have one node, 0001).
+        dimensions:
+          CacheNodeId: '0001'
         statistics: Average
         days: 14
         value: 5
@@ -1406,3 +1464,620 @@ policies:
       - type: tag
         key: leftsize-elasticache-underutilized
         value: 'rightsizing-candidate'
+    metadata:
+      category: cost-optimization
+      tier: free
+
+  # Unused AMIs keep their EBS snapshots (and the storage bill) until deregistered
+  - name: leftsize-unused-ami
+    description: |
+      Find AMIs owned by this account that are at least 90 days old and not
+      used by any EC2 instance or Auto Scaling group (launch configuration or
+      launch template). Each AMI keeps its EBS snapshots, billed at about
+      $0.05/GB-month, until it is deregistered and the snapshots are deleted.
+      Skips AMIs shared with other accounts or public, and AMIs managed by AWS
+      Backup or Data Lifecycle Manager. Launch templates not attached to an
+      ASG (Batch, EC2/Spot Fleet, Karpenter, scripts) aren't checked; the issue
+      tells users how to verify.
+    resource: aws.ami
+    filters:
+      - type: image-age
+        days: 90
+        op: ge
+      - type: unused
+        value: true
+      # Shared or public AMIs may be used by other accounts
+      - not:
+          - type: cross-account
+      # AWS Backup recovery points; deregistering them breaks the backup vault
+      - not:
+          - type: value
+            key: 'Name'
+            op: glob
+            value: 'AwsBackup_*'
+      - type: value
+        key: 'tag:aws:backup:source-resource'
+        value: absent
+      # Managed by a Data Lifecycle Manager AMI policy
+      - type: value
+        key: 'tag:aws:dlm:lifecycle-policy-id'
+        value: absent
+    metadata:
+      category: cost-optimization
+      severity: low
+      tier: free
+
+  # --- Unused and idle capacity (PointFive batch 3, LeftSize/leftsize-action#37) ---
+
+  - name: leftsize-unused-ec2-capacity-reservation
+    description: |
+      Find active On-Demand Capacity Reservations owned by this account that no instance
+      has used for 7 days: every reserved slot is free now (AvailableInstanceCount equals
+      TotalInstanceCount) and the CloudWatch UsedInstanceCount maximum over the last 7 days
+      is 0. The reservation is at least 7 days past its start date.
+
+      Unused reserved capacity is billed at the On-Demand rate of the instance type (Savings
+      Plans and regional Reserved Instances still apply to it). Capacity Blocks for ML (they
+      can't be cancelled or changed), interruptible reservations and reservations on
+      Outposts (prepaid capacity) are skipped. A reservation with a commitment can't be
+      cancelled or reduced below the committed count until the commitment ends.
+
+      Reference: https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/capacity-reservations-pricing-billing.html
+      Reference: https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/capacity-reservation-cw-metrics.html
+      Reference: https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/capacity-reservations-release.html
+    resource: aws.ec2-capacity-reservation
+    filters:
+      - type: value
+        key: State
+        value: active
+      # Shared reservations: only the owner can cancel them
+      - type: value
+        key: OwnerId
+        value: '{account_id}'
+      # Capacity Blocks for ML are prepaid and can't be cancelled or modified
+      - type: value
+        key: ReservationType
+        op: ne
+        value: capacity-block
+      - type: value
+        key: Interruptible
+        op: ne
+        value: true
+      - type: value
+        key: OutpostArn
+        value: absent
+      - type: value
+        key: TotalInstanceCount
+        op: greater-than
+        value: 0
+      # Every slot is free right now
+      - type: value
+        key: AvailableInstanceCount
+        op: eq
+        value_type: expr
+        value: TotalInstanceCount
+      - type: value
+        key: StartDate
+        value_type: age
+        op: greater-than
+        value: 7
+      # Maximum, not the latest sample: one instance at any time in the window means it was used.
+      # No missing-value: a reservation without data is not reported.
+      - type: metrics
+        name: UsedInstanceCount
+        namespace: AWS/EC2CapacityReservations
+        statistics: Maximum
+        days: 7
+        op: equal
+        value: 0
+    metadata:
+      category: cost-optimization
+      severity: high
+      tier: free
+
+  - name: leftsize-unused-ec2-dedicated-host
+    description: |
+      Find Dedicated Hosts owned by this account that are allocated (state available), have
+      no instances on them and were allocated more than 7 days ago. A Dedicated Host is
+      billed per second for as long as it is allocated, whatever runs on it.
+
+      Mac hosts have a 24-hour minimum allocation before they can be released; the 7-day age
+      covers that. A host in the Mac scrubbing workflow is `pending` (not billed) and is not
+      reported. Hosts on Outposts are skipped. A host with a Dedicated Host Reservation
+      (hostReservationId) can't be released until the reservation ends: the fix there is to
+      place instances on it.
+
+      Reference: https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/dedicated-hosts-billing.html
+      Reference: https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/dedicated-hosts-releasing.html
+      Reference: https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/mac-instance-stop.html
+    resource: aws.ec2-host
+    filters:
+      - type: value
+        key: State
+        value: available
+      # Shared hosts: only the owner can release them
+      - type: value
+        key: OwnerId
+        value: '{account_id}'
+      - type: value
+        key: OutpostArn
+        value: absent
+      - type: value
+        key: Instances
+        value: empty
+      # Longer than the 24-hour Mac minimum, and past the first days of a planned migration
+      - type: value
+        key: AllocationTime
+        value_type: age
+        op: greater-than
+        value: 7
+    metadata:
+      category: cost-optimization
+      severity: high
+      tier: free
+
+  - name: leftsize-inactive-redshift-cluster
+    description: |
+      Find available provisioned Redshift clusters older than 14 days with no database
+      connection in the last 14 days (CloudWatch DatabaseConnections maximum of 0).
+
+      On-demand node hours stop while a cluster is paused (managed storage stays billed);
+      reserved nodes are billed whether or not the cluster runs. A data sharing producer
+      can serve consumers without connections of its own, so check datashares first.
+      Paused clusters and Redshift Serverless are not covered.
+
+      Reference: https://docs.aws.amazon.com/redshift/latest/mgmt/metrics-listing.html
+      Reference: https://docs.aws.amazon.com/redshift/latest/mgmt/rs-mgmt-pause-resume-cluster.html
+    resource: aws.redshift
+    filters:
+      - type: value
+        key: ClusterStatus
+        value: available
+      - type: value
+        key: ClusterCreateTime
+        value_type: age
+        op: greater-than
+        value: 14
+      # Maximum, not the latest sample or the average: one connection in 14 days means used.
+      # No missing-value: a cluster without data (metrics not published) is not reported.
+      - type: metrics
+        name: DatabaseConnections
+        namespace: AWS/Redshift
+        statistics: Maximum
+        days: 14
+        op: equal
+        value: 0
+    metadata:
+      category: cost-optimization
+      severity: high
+      tier: free
+
+  - name: leftsize-idle-emr-cluster
+    description: |
+      Find running or waiting EMR clusters older than 7 days that were idle for the whole
+      last 7 days: the CloudWatch IsIdle metric (1 when no YARN job or task runs, checked
+      every 5 minutes) has a minimum of 1 over the window.
+
+      EMR bills the EMR fee plus the EC2 instances per second while the cluster runs.
+      IsIdle only sees YARN work, so clusters running HBase, Presto or Trino (which serve
+      without YARN jobs) are skipped. Auto-termination policies can't be read by Cloud
+      Custodian; a cluster with one would have terminated itself after at most 7 days idle.
+
+      Reference: https://docs.aws.amazon.com/emr/latest/ManagementGuide/UsingEMR_ViewingMetrics.html
+      Reference: https://docs.aws.amazon.com/emr/latest/ManagementGuide/emr-auto-termination-policy.html
+    resource: aws.emr
+    filters:
+      - type: value
+        key: Status.State
+        op: in
+        value: [WAITING, RUNNING]
+      - type: value
+        key: Status.Timeline.CreationDateTime
+        value_type: age
+        op: greater-than
+        value: 7
+      - not:
+          - type: value
+            key: 'Applications[].Name'
+            op: intersect
+            value: [HBase, Presto, PrestoSQL, Trino]
+      # Minimum, not the latest sample: idle at every 5-minute check of the 7 days.
+      # No missing-value: a cluster without data (unreachable, metrics not published) is not reported.
+      - type: metrics
+        name: IsIdle
+        namespace: AWS/ElasticMapReduce
+        statistics: Minimum
+        days: 7
+        op: equal
+        value: 1
+    metadata:
+      category: cost-optimization
+      severity: high
+      tier: free
+
+  - name: leftsize-inactive-workspace
+    description: |
+      Find WorkSpaces (available or stopped) whose user last connected more than 30 days
+      ago (DescribeWorkspacesConnectionStatus LastKnownUserConnectionTimestamp).
+
+      AlwaysOn WorkSpaces are billed a fixed monthly fee; AutoStop WorkSpaces a lower
+      monthly fee for storage and infrastructure plus hours used, so an unused AutoStop
+      WorkSpace still costs its monthly fee. WorkSpaces that never had a connection are not
+      reported: the API has no creation date, so a new WorkSpace can't be told apart from
+      an abandoned one. A WorkSpace with a session open now (ConnectionState CONNECTED,
+      for example a kiosk that never disconnects) is not reported either.
+
+      Reference: https://docs.aws.amazon.com/workspaces/latest/api/API_WorkspaceConnectionStatus.html
+      Reference: https://docs.aws.amazon.com/workspaces/latest/adminguide/running-mode.html
+    resource: aws.workspaces
+    filters:
+      - type: value
+        key: State
+        op: in
+        value: [AVAILABLE, STOPPED]
+      - type: connection-status
+        key: LastKnownUserConnectionTimestamp
+        value_type: age
+        op: greater-than
+        value: 30
+      # A session open for weeks keeps an old LastKnownUserConnectionTimestamp; stopped
+      # WorkSpaces report UNKNOWN and stay in
+      - type: connection-status
+        key: ConnectionState
+        op: ne
+        value: CONNECTED
+    metadata:
+      category: cost-optimization
+      severity: medium
+      tier: free
+
+  # --- Configuration that keeps capacity running (PointFive batch 4, LeftSize/leftsize-action#38) ---
+
+  - name: leftsize-aurora-serverless-v2-no-auto-pause
+    description: |
+      Find non-production Aurora Serverless v2 clusters with a minimum capacity above 0 ACUs
+      on an engine version that supports auto-pause (minimum 0 ACUs). Every Aurora
+      Serverless v2 instance is billed at least its minimum capacity around the clock, even
+      with no connections; with a minimum of 0 an idle instance pauses and its instance
+      charge stops (storage stays billed). Resuming takes about 15 seconds (30 or more after
+      a pause of over 24 hours).
+
+      Only clusters whose DB instances are all Aurora Serverless v2 (db.serverless) are
+      reported: in a cluster with a provisioned instance the writer never pauses.
+      Engine versions with auto-pause (Aurora User Guide capacity table, checked
+      2026-12-27): Aurora MySQL 3.08.0 and higher, Aurora MySQL 8.4.10 and higher,
+      Aurora PostgreSQL 13.15, 14.12, 15.7, 16.3, 17.4, 18.3 and higher. Instances still
+      don't pause with RDS Proxy, a zero-ETL integration, logical/binlog replication, in
+      an Aurora global database, or with open connections; the templates name these.
+
+      Non-production is decided per resource by classify_environment in run.py (after
+      Custodian): environment tags on the resource or its resource group, then words
+      in the resource or resource group name (acc, test, dev, uat, staging, ...), then
+      a resource group suffix such as -A or -T, then the AWS account name/alias or Azure
+      subscription name/tags (one account per environment). Any production signal wins;
+      resources without positive non-production evidence are never reported.
+
+      Reference: https://docs.aws.amazon.com/AmazonRDS/latest/AuroraUserGuide/aurora-serverless-v2-auto-pause.html
+      Reference: https://docs.aws.amazon.com/AmazonRDS/latest/AuroraUserGuide/aurora-serverless-v2.how-it-works.html#aurora-serverless-v2.how-it-works.capacity
+    resource: aws.rds-cluster
+    filters:
+      - type: value
+        key: Engine
+        op: in
+        value: [aurora-mysql, aurora-postgresql]
+      # Aurora Serverless v2 runs in provisioned engine mode (v1 is "serverless")
+      - type: value
+        key: EngineMode
+        value: provisioned
+      - type: value
+        key: Status
+        value: available
+      - type: value
+        key: ServerlessV2ScalingConfiguration.MinCapacity
+        op: greater-than
+        value: 0
+      # Engine version supports 0 ACUs and every DB instance is db.serverless
+      - type: serverless-v2-auto-pause
+    metadata:
+      category: cost-optimization
+      severity: medium
+      tier: free
+
+  - name: leftsize-sagemaker-notebook-no-auto-stop
+    description: |
+      Find SageMaker notebook instances that are running (InService), were created more
+      than 7 days ago and have no idle auto-stop: no lifecycle configuration, or an OnStart
+      script without an idle check (it mentions none of autostop, auto-stop, idle or
+      stop-notebook-instance). A notebook instance is billed per hour while InService,
+      whether or not anyone uses it.
+
+      Only the OnStart script counts: an auto-stop cron set up in OnCreate is gone after
+      the first restart. A script that can't be decoded counts as having an idle check
+      (not reported). AWS's sample auto-stop-idle lifecycle configuration stops the
+      notebook after an hour without kernel activity.
+
+      Reference: https://docs.aws.amazon.com/sagemaker/latest/dg/notebook-lifecycle-config.html
+      Reference: https://github.com/aws-samples/amazon-sagemaker-notebook-instance-lifecycle-config-samples/tree/master/scripts/auto-stop-idle
+    resource: aws.sagemaker-notebook
+    filters:
+      - type: value
+        key: NotebookInstanceStatus
+        value: InService
+      - type: value
+        key: CreationTime
+        value_type: age
+        op: greater-than
+        value: 7
+      - type: idle-auto-stop-missing
+    metadata:
+      category: cost-optimization
+      severity: medium
+      tier: free
+
+  - name: leftsize-ebs-snapshot-archive-candidate
+    description: |
+      Find standard-tier EBS snapshots older than 90 days that are the only snapshot of a
+      volume that still exists, hold at least 50 GB of data, are owned by this account and
+      not used by an AMI, a launch template (default or latest version) or an Auto Scaling
+      launch configuration, not managed by AWS Backup or Data Lifecycle Manager, not shared
+      with other accounts and not a temporarily restored archive.
+
+      Archiving converts a snapshot to a full snapshot at $0.0125 per GB-month instead of
+      $0.05 (us-east-1). For the only snapshot of a volume the full size equals its
+      standard-tier size, so archiving cuts its storage cost by 75%. Archiving one of
+      several incremental snapshots of a volume can cost more than it saves (the full copy
+      is billed while shared blocks stay in the standard tier), so those are not reported.
+      Archived snapshots have a 90-day minimum, take up to 72 hours to restore and can't be
+      used to create a volume until restored. Snapshots of deleted volumes are covered by
+      leftsize-orphaned-ebs-snapshots. Locked snapshots can be archived and are not excluded.
+
+      Reference: https://docs.aws.amazon.com/ebs/latest/userguide/snapshot-archive-considerations.html
+      Reference: https://docs.aws.amazon.com/ebs/latest/userguide/archiving-guidelines.html
+      Reference: https://docs.aws.amazon.com/ebs/latest/userguide/snapshot-archive-pricing.html
+    resource: aws.ebs-snapshot
+    filters:
+      - type: value
+        key: State
+        value: completed
+      # Snapshots without a StorageTier field predate archiving and are standard
+      - type: value
+        key: StorageTier
+        op: not-in
+        value: [archive]
+      - type: value
+        key: StartTime
+        value_type: age
+        op: greater-than
+        value: 90
+      # A temporarily restored archived snapshot shows StorageTier standard plus
+      # RestoreExpiryTime; AWS archives it again by itself
+      - type: value
+        key: RestoreExpiryTime
+        value: absent
+      # Noise floor on the billed data: archiving saves $0.0375 per GB-month (decimal GB, as
+      # EBS bills snapshot storage), under $1.88/month below 50 GB. For the only snapshot of
+      # a volume FullSnapshotSizeInBytes is its standard-tier size; the volume size (GiB) is
+      # the fallback when DescribeSnapshots doesn't return it
+      - or:
+          - type: value
+            key: FullSnapshotSizeInBytes
+            op: gte
+            value: 50000000000
+          - and:
+              - type: value
+                key: FullSnapshotSizeInBytes
+                value: absent
+              - type: value
+                key: VolumeSize
+                op: gte
+                value: 50
+      # c7n lists only this account's snapshots (OwnerIds self)
+      - type: value
+        key: OwnerId
+        value: present
+      # AWS Backup moves its own snapshots to cold storage; DLM has its own archive rules
+      - not:
+          - type: value
+            key: Description
+            op: glob
+            value: 'This snapshot is created by the AWS Backup service*'
+      - type: value
+        key: 'tag:aws:backup:source-resource'
+        value: absent
+      - type: value
+        key: 'tag:aws:dlm:lifecycle-policy-id'
+        value: absent
+      # AMI snapshots can only be archived once every AMI using them is disabled. `unused`
+      # covers AMIs and launch templates/configurations of Auto Scaling groups ...
+      - type: unused
+        value: true
+      # ... and this covers every launch template (default and latest version)
+      - type: not-in-launch-template
+      # The source volume still exists (snapshots of deleted volumes: orphaned rule)
+      - type: volume
+        key: VolumeId
+        value: present
+      # No other standard-tier snapshot of the volume: archiving frees all its blocks
+      - type: sole-volume-snapshot
+      # Accounts the snapshot is shared with lose access when it is archived. Not c7n's
+      # cross-account filter: inside `not` a failed attribute read would count as unshared
+      - type: snapshot-not-shared
+    metadata:
+      category: cost-optimization
+      severity: low
+      tier: free
+
+  - name: leftsize-batch-compute-min-vcpus
+    description: |
+      Find managed AWS Batch compute environments on EC2 or Spot with a minimum vCPU count
+      above 0. Batch keeps instances for minvCpus running even with no jobs in the queue,
+      and also while the compute environment is DISABLED; with a minimum of 0 it scales to
+      zero instances when idle. New jobs then wait for an instance to start (a few minutes).
+
+      Fargate compute environments have no minvCpus and are not reported.
+
+      Reference: https://docs.aws.amazon.com/batch/latest/APIReference/API_ComputeResource.html
+      Reference: https://docs.aws.amazon.com/batch/latest/APIReference/API_UpdateComputeEnvironment.html
+    resource: aws.batch-compute
+    filters:
+      - type: value
+        key: type
+        value: MANAGED
+      - type: value
+        key: status
+        value: VALID
+      - type: value
+        key: computeResources.type
+        op: in
+        value: [EC2, SPOT]
+      - type: value
+        key: computeResources.minvCpus
+        op: greater-than
+        value: 0
+    metadata:
+      category: cost-optimization
+      severity: medium
+      tier: free
+
+  # --- CloudWatch and related-API filters (PointFive batch 5, LeftSize/leftsize-action#39) ---
+
+  - name: leftsize-idle-sagemaker-endpoint
+    description: |
+      Find SageMaker AI real-time endpoints (InService, older than 14 days) with at least one
+      variant on instances and no Invocations in the last 14 days, summed over every
+      CloudWatch series of the endpoint (all production and shadow variants).
+
+      Instance-based endpoints bill every instance hour, used or not (ml.m5.large: $0.115 an
+      hour in us-east-1, about $84/month per instance). Not reported: asynchronous endpoints
+      (they don't publish Invocations and can scale to zero), endpoints with only serverless
+      variants (billed per request), and endpoints that host inference components (their
+      invocations are published per InferenceComponentName).
+
+      Reference: https://docs.aws.amazon.com/sagemaker/latest/dg/monitoring-cloudwatch.html
+      Reference: https://docs.aws.amazon.com/sagemaker/latest/dg/async-inference-monitor.html
+      Reference: https://aws.amazon.com/sagemaker/ai/pricing/
+    resource: aws.sagemaker-endpoint
+    filters:
+      - type: value
+        key: EndpointStatus
+        value: InService
+      # Sum of every datapoint of the 14 days over every series, not the latest sample: one
+      # request at any time keeps the endpoint. Invocations is only published when there are
+      # requests, so "no series" is 0; the filter skips endpoints younger than the window.
+      - type: sagemaker-endpoint-idle
+        days: 14
+    metadata:
+      category: cost-optimization
+      severity: high
+      tier: free
+
+  - name: leftsize-idle-network-firewall
+    description: |
+      Find AWS Network Firewall firewalls (status READY) whose endpoints received no packets
+      in the last 14 days: the CloudWatch ReceivedPackets Sum over every series of the
+      firewall (per Availability Zone and engine) is 0, and every firewall endpoint is older
+      than 14 days.
+
+      Each firewall endpoint bills $0.395 an hour in us-east-1 (about $288/month per
+      Availability Zone) whether traffic flows or not. Not reported: firewalls attached to a
+      transit gateway or a NAT gateway, and firewalls with VPC endpoint associations
+      (secondary endpoints): their traffic can't be read from the firewall's own series
+      with certainty.
+
+      Reference: https://docs.aws.amazon.com/network-firewall/latest/developerguide/monitoring-cloudwatch.html
+      Reference: https://aws.amazon.com/network-firewall/pricing/
+    resource: aws.firewall
+    filters:
+      - type: value
+        key: FirewallStatus.Status
+        value: READY
+      - type: value
+        key: TransitGatewayId
+        value: absent
+      - type: value
+        key: NatGatewayMappings
+        value: empty
+      - or:
+          - type: value
+            key: NumberOfAssociations
+            value: absent
+          - type: value
+            key: NumberOfAssociations
+            value: 0
+      # Sum over the whole window, not the latest sample. ReceivedPackets is only published
+      # when nonzero, so "no series" is 0; the filter requires every endpoint to be older
+      # than the window.
+      - type: firewall-no-traffic
+        metric: ReceivedPackets
+        days: 14
+    metadata:
+      category: cost-optimization
+      severity: high
+      tier: free
+
+  - name: leftsize-inactive-dms-replication-instance
+    description: |
+      Find available DMS replication instances older than 14 days that no task used in the
+      last 14 days: every task on the instance is stopped, failed or ready and last started,
+      stopped or loaded more than 14 days ago, or the instance has no tasks at all.
+
+      A replication instance bills every hour until it is deleted; it can't be stopped
+      (dms.t3.medium $0.0745, dms.c5.large $0.119, dms.r5.large $0.176 an hour in us-east-1,
+      double for Multi-AZ, plus storage). Instance metrics such as CPU say nothing about
+      migrations, so task status and dates are the signal. Instances in the free tier
+      (FreeUntil in the future) and DMS Serverless are not reported.
+
+      Reference: https://docs.aws.amazon.com/dms/latest/APIReference/API_ReplicationTask.html
+      Reference: https://aws.amazon.com/dms/pricing/
+    resource: aws.dms-instance
+    filters:
+      - type: value
+        key: ReplicationInstanceStatus
+        value: available
+      - type: value
+        key: InstanceCreateTime
+        value_type: age
+        op: greater-than
+        value: 14
+      - type: dms-instance-no-task-activity
+        days: 14
+    metadata:
+      category: cost-optimization
+      severity: medium
+      tier: free
+
+  - name: leftsize-efs-no-cold-storage-lifecycle
+    description: |
+      Find available EFS file systems older than 30 days with at least 100 GiB in the
+      Standard storage class and a lifecycle configuration that moves nothing to Infrequent
+      Access or Archive (no TransitionToIA and no TransitionToArchive policy).
+
+      Standard costs $0.30 per GB-month in us-east-1, Infrequent Access $0.016 (Elastic
+      throughput; $0.025 with Bursting or Provisioned) and Archive $0.008, plus $0.01 per GB
+      read from IA. EFS meters storage in binary GB (GiB). How much moves depends on how
+      much data goes unread; the saving is an upper bound. File systems created through the
+      API, CLI or IaC have no lifecycle policy unless one is set.
+
+      Reference: https://docs.aws.amazon.com/efs/latest/ug/lifecycle-management-efs.html
+      Reference: https://docs.aws.amazon.com/efs/latest/ug/features.html
+      Reference: https://aws.amazon.com/efs/pricing/
+    resource: aws.efs
+    filters:
+      - type: value
+        key: LifeCycleState
+        value: available
+      - type: value
+        key: CreationTime
+        value_type: age
+        op: greater-than
+        value: 30
+      # 100 GiB (EFS bills binary GB): below that the saving is at most about $28/month
+      - type: value
+        key: SizeInBytes.ValueInStandard
+        op: gte
+        value: 107374182400
+      - type: efs-cold-tier-missing
+    metadata:
+      category: cost-optimization
+      severity: low
+      tier: free

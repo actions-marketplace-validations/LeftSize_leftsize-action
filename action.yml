@@ -1,5 +1,5 @@
 name: 'LeftSize Cloud Cost Optimization'
-description: 'Scan AWS and Azure infrastructure for cost optimization opportunities using Cloud Custodian'
+description: 'Dependabot for cloud waste: scan AWS, Azure and Cloudflare read-only and get GitHub issues for idle resources and retirements'
 author: 'LeftSize'
 branding:
   icon: 'cloud'
@@ -23,13 +23,13 @@ inputs:
   
   # Backend configuration
   backend-url:
-    description: 'LeftSize backend API URL'
+    description: 'LeftSize backend API URL (must be an https URL on a LeftSize domain)'
     required: false
     default: 'https://api.leftsize.com'
   
   # Stats mode inputs
   period:
-    description: 'Stats period: 7d, 30d, 90d, or all (stats mode only)'
+    description: 'Stats period: 7d, 30d, 90d, or all; counts findings scans reported in that period (stats mode only)'
     required: false
     default: '30d'
   
@@ -39,29 +39,38 @@ inputs:
     default: 'markdown'
   
   report:
-    description: 'Report type: summary, detailed, or executive (stats mode only)'
+    description: 'Markdown report type: summary, detailed (adds breakdowns by status and cloud), or executive (two lines) (stats mode only)'
     required: false
     default: 'summary'
   
   # Cloud provider configuration (scan mode)
   cloud-provider:
-    description: 'Cloud provider to scan (azure or aws)'
+    description: 'Cloud provider to scan (azure, aws or cloudflare)'
     required: false
     default: 'azure'
   
   # Azure-specific inputs
   azure-subscription-ids:
-    description: 'Comma-separated Azure subscription IDs to scan (empty = all accessible)'
+    description: 'Azure subscription ID(s) used for scoping and currency detection. The scan covers the subscription selected by azure/login.'
     required: false
   
   # AWS-specific inputs
   aws-regions:
-    description: 'Comma-separated AWS regions to scan (empty = all accessible)'
+    description: 'Comma-separated AWS regions to scan, or "all" for every enabled region (empty = the region of the AWS login step)'
     required: false
   
+  # Cloudflare-specific inputs
+  cloudflare-api-token:
+    description: 'Read-only Cloudflare API token (cloud-provider: cloudflare); see support.leftsize.com/cloudflare-setup. Account-owned token, all Read: Zone, Zone Settings, DNS, SSL and Certificates (zone); Account Settings, Account Analytics, Account API Tokens, Workers Scripts, Workers R2 Storage, Access: Apps and Policies, Access: Service Tokens, Access: Audit Logs, Access: Organizations, Identity Providers, and Groups, Cloudflare Tunnel, Load Balancing: Monitors and Pools (account). Page Rules and Registrar rules need a user token with Page Rules Read and Registrar Domains Read. Rules whose permission is missing are reported as not run. Pass it from a secret; without it, CLOUDFLARE_API_TOKEN from the environment is used.'
+    required: false
+
+  cloudflare-account-ids:
+    description: 'Comma-separated Cloudflare account IDs to scan (empty = every account the token can read)'
+    required: false
+
   # Environment configuration
   environment-name:
-    description: 'Environment name for this scan (e.g., Production, Development, Acceptance). Auto-detected from resource names if not specified.'
+    description: 'Environment of the scanned resources. Leave empty to detect it per resource from environment tags and resource / resource group names. Set one value for the whole scan (e.g. Production), or name=environment pairs for a subscription or account with several environments (e.g. "Freelance-NG-A=acceptance, Freelance-NG-P=production, *-dev-*=development"), matched against resource group and resource names. Values that are not an environment (such as the matrix label MAIN) are ignored.'
     required: false
   
   # Currency configuration
@@ -71,13 +80,18 @@ inputs:
   
   # Policy configuration
   include-policies:
-    description: 'Comma-separated policy categories to include (e.g., cost-optimization,governance,security)'
+    description: 'Comma-separated rule categories to run: cost-optimization, deprecation, governance, security (empty = all)'
     required: false
   
   exclude-policies:
-    description: 'Comma-separated specific policy names to exclude (e.g., leftsize-idle-vm)'
+    description: 'Comma-separated rule names to skip, with or without the leftsize- prefix (e.g., leftsize-idle-vm,unused-public-ip)'
     required: false
   
+  auto-close:
+    description: 'Let LeftSize close an issue once its problem is gone (after a warning comment and a week''s grace). Set to false to close issues yourself; findings that are gone still stop counting.'
+    required: false
+    default: 'true'
+
   # Execution options
   verbose:
     description: 'Enable verbose logging'
@@ -95,8 +109,20 @@ outputs:
     value: ${{ steps.run.outputs.findings-submitted }}
   
   findings-json:
-    description: 'JSON string of all findings (scan mode)'
+    description: 'JSON string of all findings (scan mode); empty array when larger than 512 KB, use findings-file then'
     value: ${{ steps.run.outputs.findings-json }}
+  
+  findings-file:
+    description: 'Path of a JSON file with all findings (scan mode)'
+    value: ${{ steps.run.outputs.findings-file }}
+  
+  failed-policies:
+    description: 'JSON array of checks that did not run, e.g. because of a missing read permission (scan mode). Empty array when the scan was complete'
+    value: ${{ steps.run.outputs.failed-policies }}
+  
+  limit-exceeded:
+    description: 'Whether findings were not submitted because the plan repository limit was reached (scan mode)'
+    value: ${{ steps.run.outputs.limit-exceeded }}
   
   # Stats mode outputs
   report:
@@ -108,7 +134,7 @@ outputs:
     value: ${{ steps.run.outputs.stats-json }}
   
   fix-ratio:
-    description: 'Fix ratio percentage (stats mode)'
+    description: 'Percentage of findings no longer open (stats mode)'
     value: ${{ steps.run.outputs.fix-ratio }}
   
   potential-savings:
@@ -131,12 +157,12 @@ runs:
   using: 'composite'
   steps:
     - name: Setup Python
-      uses: actions/setup-python@v5
+      uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
       with:
         python-version: '3.11'
     
     - name: Cache pip dependencies
-      uses: actions/cache@v4
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ~/.cache/pip
         key: ${{ runner.os }}-pip-leftsize-${{ hashFiles(format('{0}/requirements.txt', github.action_path)) }}
@@ -146,7 +172,7 @@ runs:
     - name: Install dependencies
       shell: bash
       run: |
-        pip install --quiet -r "${{ github.action_path }}/requirements.txt"
+        pip install --quiet --disable-pip-version-check -r "${{ github.action_path }}/requirements.txt"
     
     - name: Run LeftSize
       id: run
@@ -162,11 +188,14 @@ runs:
         LEFTSIZE_CLOUD_PROVIDER: ${{ inputs.cloud-provider }}
         LEFTSIZE_AZURE_SUBSCRIPTION_IDS: ${{ inputs.azure-subscription-ids }}
         LEFTSIZE_AWS_REGIONS: ${{ inputs.aws-regions }}
+        LEFTSIZE_CLOUDFLARE_ACCOUNT_IDS: ${{ inputs.cloudflare-account-ids }}
+        LEFTSIZE_CLOUDFLARE_API_TOKEN: ${{ inputs.cloudflare-api-token }}
         LEFTSIZE_ENVIRONMENT_NAME: ${{ inputs.environment-name }}
         LEFTSIZE_CURRENCY: ${{ inputs.currency }}
         LEFTSIZE_INCLUDE_POLICIES: ${{ inputs.include-policies }}
         LEFTSIZE_EXCLUDE_POLICIES: ${{ inputs.exclude-policies }}
         LEFTSIZE_VERBOSE: ${{ inputs.verbose }}
+        LEFTSIZE_AUTO_CLOSE: ${{ inputs.auto-close }}
       run: |
         MODE="${LEFTSIZE_MODE:-scan}"
         
@@ -184,19 +213,11 @@ runs:
           echo "::endgroup::"
         fi
         
-        # Run the Python runner
-        python3 "${{ github.action_path }}/run.py"
-        
-        # Capture exit code
-        EXIT_CODE=$?
-        
-        if [ $EXIT_CODE -eq 0 ]; then
-          if [ "$MODE" = "stats" ]; then
-            echo "✅ LeftSize stats completed successfully"
-          else
-            echo "✅ LeftSize scan completed successfully"
-          fi
+        # Run the Python runner (GitHub runs this shell with -e, so test the exit code directly)
+        if python3 "${{ github.action_path }}/run.py"; then
+          echo "✅ LeftSize $MODE completed successfully"
         else
+          EXIT_CODE=$?
           echo "❌ LeftSize failed with exit code $EXIT_CODE"
           exit $EXIT_CODE
         fi

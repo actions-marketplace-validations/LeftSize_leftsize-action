@@ -4,7 +4,7 @@
 
 **Purpose**: GitHub Action for running LeftSize cloud cost scans  
 **Location**: `https://github.com/LeftSize/leftsize-action`  
-**Type**: Docker-based GitHub Action (Linux only)  
+**Type**: Composite GitHub Action (setup-python 3.11 + pip install + run.py on the runner; Linux runners)  
 **Distribution**: GitHub Marketplace (planned)
 
 ## How It Works
@@ -31,11 +31,14 @@ LeftSize is a "Dependabot for Cloud Waste" - it scans your cloud infrastructure 
 - RDS: `arn:aws:rds:{region}::db/{id}`
 - EBS: `arn:aws:ec2:{region}::volume/{id}`
 
+**Cloudflare** (zones): `cloudflare:account/{account_id}/zone/{zone_name}`. The zone name, not the zone ID, so a finding survives deleting and re-adding the zone.
+
 ### Scope Format
 
 Scope is used to group findings and is derived from resource IDs:
 - **Azure**: `azure:subscription/{id}/resourceGroup/{rg}`
 - **AWS**: `aws:account/{account_id}/region/{region}` (e.g., `aws:account/123456789012/region/eu-west-1`)
+- **Cloudflare**: `cloudflare:account/{account_id}`
 
 **Multi-account AND multi-region support**: AWS scopes use the 12-digit account ID (retrieved via STS GetCallerIdentity at scan start) combined with the region to properly isolate findings. This prevents findings from one account/region being incorrectly marked as "resolved" when scanning a different account or region.
 
@@ -77,15 +80,35 @@ Also update the `resourceName` fallback chain in `convert_resource_to_finding()`
 
 **Test coverage is mandatory**: add a case to `tests/test_resource_id_extraction.py` for every new branch. The suite must never fall through to the `aws:/unknown` path for a supported resource.
 
+### Cloudflare provider (`c7n_cloudflare/`)
+
+Cloud Custodian has no Cloudflare provider, so this repository ships one (read-only, API token in `CLOUDFLARE_API_TOKEN`; optional `CLOUDFLARE_ACCOUNT_IDS`).
+
+- c7n 0.9.48 has no plugin loading: the stock `custodian` CLI never imports an out-of-tree provider or filter. `run.py` (~line 1228) runs `leftsize_custodian.py` (imports `c7n_cloudflare`, `leftsize_azure` and `leftsize_aws`, then calls `c7n.cli.main`) for all providers (aws, azure, cloudflare).
+- `leftsize_aws.py`: LeftSize's AWS additions, registered on import: the `aws.bedrock-model-usage` resource with its `bedrock-end-of-life` filter, the `nat-gateway-no-traffic` filter (on `aws.nat-gateway`), a `metrics` filter on `aws.ec2-capacity-reservation` (c7n has none; dimension `CapacityReservationId`, the policy sets namespace `AWS/EC2CapacityReservations`), `serverless-v2-auto-pause` (on `aws.rds-cluster`; the Aurora engine versions that accept 0 ACUs live in `AURORA_*_AUTO_PAUSE`, review them when AWS adds versions), `idle-auto-stop-missing` (on `aws.sagemaker-notebook`), `sole-volume-snapshot` / `snapshot-not-shared` / `not-in-launch-template` (on `aws.ebs-snapshot`), and the batch 5 filters `sagemaker-endpoint-idle` (on `aws.sagemaker-endpoint`), `firewall-no-traffic` (on `aws.firewall`), `dms-instance-no-task-activity` (on `aws.dms-instance`) and `efs-cold-tier-missing` (on `aws.efs`). The batch 5 CloudWatch filters sum every series that carries the resource's dimension (`series_total`; metrics published only when nonzero, so at most 14 days and the resource must be older than the window). `nat-gateway-no-traffic` sums its series the same way via `nat_gateway_total` and has no age guard. These filters raise on a failed API call (the rule fails for that Region). Stock `custodian validate` rejects policies using them; validate with `python leftsize_custodian.py validate`.
+- `leftsize_azure.py`: LeftSize's filters on c7n-azure resource types, registered on import. `query-api-keys` (on `azure.app-insights`) lists a component's API keys (names and permissions only) and matches keys with query access (`.../components/<name>/api` in `linkedReadProperties`). Take the resource group from the resource id: the raw listing has no `resourceGroup`. A component whose keys can't be read is skipped with a warning on the `custodian.leftsize.azure` logger, which run.py shows and records as a scan problem (like the Cloudflare provider's warnings); if none can be read, the rule fails. Policies that use these filters fail `custodian validate` with the stock CLI; validate with `python leftsize_custodian.py validate`.
+- `leftsize_azure.py` also registers the resource `azure.machine-learning-compute`: the computes of every Machine Learning workspace (also Foundry hubs; Foundry projects, kind `Project`, are skipped because their compute is listed on the hub; `Workspace.enable_additional_properties_sending()` keeps `kind`, which the installed SDK model drops), one resource per compute with its ARM id `.../workspaces/{ws}/computes/{name}` (child of `azure.machine-learning-workspace`; annotations `c7n:parent-id` and `c7n:workspace-name`). It lists them with REST api-version 2025-12-01, not the installed SDK (API 2023-04-01 has no `idleTimeBeforeShutdown`). A workspace that can't be listed is skipped with a warning (coverage is then degraded); if none can be listed, every rule on the resource fails (the check runs in `augment()`, before Custodian's scan-wide cache saves the empty list). A page without a `value` array counts as a failed listing, not as no computes; computes are deduplicated by id. Filter `no-idle-shutdown`: compute instances without idle shutdown and without an enabled stop schedule. `_scanned_where` in `leftsize_custodian.py` treats `leftsize_azure` managers like `c7n_azure` ones, so coverage names the subscription.
+- Resources:
+  - `cloudflare.zone` (`GET /zones`). Filters: `zone-setting` (any `/zones/{id}/settings/{setting}`), `zone-detail` (any `GET /zones/{id}/{path}`, e.g. `dnssec`), `page-rules`.
+  - `cloudflare.worker-script` (settings summarised under `leftsize`; binding values are never stored). Filters: `invocations` (GraphQL request count), `plaintext-secrets`.
+  - `cloudflare.api-token` (account-owned tokens; `leftsize.writePermissions`, `leftsize.ipRestricted`).
+  - `cloudflare.r2-bucket` (default jurisdiction). Filters: `bucket-detail` (e.g. `domains/managed`, `cors`), `multipart-abort-rule`, `cold-standard-storage` (GraphQL `r2StorageAdaptiveGroups` + `r2OperationsAdaptiveGroups`, one query per account; needs Account Analytics Read).
+  - Account-level resources scan `CLOUDFLARE_ACCOUNT_IDS`, else `/accounts`, else the accounts of the zones the token can read.
+  - Every resource gets `c7n:cloudflare-id` (`account/{id}/{kind}/{name}`), which `extract_resource_id()` turns into the LeftSize resource ID. Plain `value` filters work on the API fields.
+- New resource type: add a class in `c7n_cloudflare/resources/`, register it in `Cloudflare.resource_map` (`provider.py`), add `RESOURCE_FIELD_PATHS['cloudflare.<type>']` and a resource ID branch in `extract_resource_id()`.
+- Policies live in `policies/cloudflare-*.yml`; each provider only runs files with its own prefix. Tests: `tests/test_cloudflare.py` (Custodian's real filter chain, HTTP replaced by a fake).
+- Token permissions: see the `cloudflare-api-token` input in `action.yml`. A missing permission fails only the rules that need it (Custodian exit 2, recorded as a scan problem).
+
 ## Architecture
 
 ### Action Type
 
-**Docker Container Action**:
-- Runs on Linux runners only (ubuntu-latest, ubuntu-20.04, ubuntu-22.04)
-- Uses Python 3.12 base image
-- Includes Cloud Custodian and dependencies
-- Self-contained, no external infrastructure required
+**Composite Action** (`action.yml` → `runs: using: composite`):
+- `actions/setup-python` (3.11, pinned by SHA), `pip install -r requirements.txt`, then `python3 run.py` on the customer's runner
+- There is no container image: the action only runs as a composite action (the old Dockerfile, `entrypoint.sh` and ghcr.io publish workflow were removed)
+- Test tools live in `requirements-dev.txt`, not `requirements.txt` (that one is installed on customer runners)
+- Safety: Custodian always runs with `--dry-run` and policies' `actions:` are stripped before running (`strip_policy_actions`)
+- Failures: a policy file that can't run returns None; no file running at all fails the step (exit 1); partial failures go to `config['scan_problems']` → job summary + `failed-policies` output
 
 ### Entrypoint
 
@@ -110,7 +133,7 @@ Also update the `resourceName` fallback chain in `convert_resource_to_finding()`
 
 **Optional**:
 - `backend-url` - LeftSize backend API URL (default: `https://api.leftsize.com`)
-- `cloud-provider` - Cloud provider: `azure` or `aws` (default: `azure`)
+- `cloud-provider` - Cloud provider: `azure`, `aws` or `cloudflare` (default: `azure`)
 - `azure-subscription-ids` - Comma-separated Azure subscription IDs (default: all accessible)
 - `aws-regions` - Comma-separated AWS regions (default: all accessible)
 - `include-policies` - Policy categories: `cost-optimization`, `governance`, `security` (default: all)
@@ -196,7 +219,8 @@ policies:
         metric: Percentage CPU
         op: lt
         threshold: 5
-        days: 7
+        interval: P1D
+        timeframe: 168  # hours, not days (c7n-azure metric filter)
       - type: value
         key: powerState
         op: eq
@@ -320,59 +344,20 @@ export INPUT_VERBOSE=true
 python run.py
 ```
 
-### Docker Testing
-
-```bash
-# Build container
-docker build -t leftsize-action .
-
-# Run container
-docker run --rm \
-  -e INPUT_INSTALLATION_ID=123456 \
-  -e INPUT_REPOSITORY_TOKEN=token_abc123 \
-  -e INPUT_CLOUD_PROVIDER=azure \
-  -e AZURE_CLIENT_ID=$AZURE_CLIENT_ID \
-  -e AZURE_TENANT_ID=$AZURE_TENANT_ID \
-  -e AZURE_SUBSCRIPTION_ID=$AZURE_SUBSCRIPTION_ID \
-  leftsize-action
-```
-
 ### Adding New Policies
 
 1. Create YAML file in appropriate directory
 2. Follow Cloud Custodian policy format
 3. Add metadata (category, severity, savings estimate)
-4. Test with `custodian validate`
+4. Test with `python leftsize_custodian.py validate` (the stock `custodian` CLI doesn't know LeftSize's Cloudflare provider or Azure filters)
 5. Document in README
 
 ```bash
 # Validate policy syntax
-custodian validate policies/azure/cost-optimization/new-policy.yml
+python leftsize_custodian.py validate policies/azure-deprecations.yml
 
 # Dry-run policy
-custodian run --dryrun policies/azure/cost-optimization/new-policy.yml
-```
-
-## Dockerfile
-
-```dockerfile
-FROM python:3.12-slim
-
-# Install Cloud Custodian
-RUN pip install --no-cache-dir \
-    c7n \
-    c7n-azure \
-    c7n-aws
-
-# Copy policies and entrypoint
-COPY policies /policies
-COPY run.py /run.py
-COPY requirements.txt /requirements.txt
-
-# Install dependencies
-RUN pip install --no-cache-dir -r /requirements.txt
-
-ENTRYPOINT ["python", "/run.py"]
+python leftsize_custodian.py run --dryrun -s out policies/azure-deprecations.yml
 ```
 
 ## Dependencies
@@ -415,6 +400,8 @@ boto3==1.34.x             # AWS SDK
 ## Testing
 
 ### Unit Tests
+
+CI (`.github/workflows/ci.yml`, on pull requests and pushes to main) installs `requirements-dev.txt`, validates every `policies/*.yml` with `python leftsize_custodian.py validate` and runs `python -m pytest -q`. Tests must be hermetic: `tests/conftest.py` makes any real c7n_azure `Session` fail the test (other credential paths, e.g. `DefaultAzureCredential` or boto3, are not guarded) and resets run.py's lookup globals per test, so pass a fake Resource Graph client (or monkeypatch `c7n_azure.session.Session`) instead of relying on `az login`.
 
 ```bash
 # Run tests

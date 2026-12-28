@@ -100,7 +100,14 @@ class TestValidateBackendUrl:
         """Valid HTTPS URLs should pass"""
         assert validate_backend_url("https://api.leftsize.com") is True
         assert validate_backend_url("https://leftsize.io/api") is True
-        assert validate_backend_url("https://example.com:8443/path") is True
+        assert validate_backend_url("https://staging.api.leftsize.com:8443/path") is True
+
+    def test_only_leftsize_hosts(self):
+        """The repository token goes to this URL, so other hosts are rejected"""
+        assert validate_backend_url("https://example.com/api") is False
+        assert validate_backend_url("https://leftsize.com.evil.com/") is False
+        assert validate_backend_url("https://evilleftsize.com/") is False
+        assert validate_backend_url("https://user:pass@api.leftsize.com/") is False
     
     def test_invalid_http(self):
         """HTTP (non-HTTPS) URLs should fail"""
@@ -283,3 +290,29 @@ class TestSanitizeForLogging:
         assert sanitize_for_logging("simple string") == "simple string"
         assert sanitize_for_logging(123) == 123
         assert sanitize_for_logging(None) is None
+
+
+class TestDebugLogging:
+    """LEFTSIZE_DEBUG alone must show LeftSize's debug output (Custodian log, API response)."""
+
+    def _level(self, monkeypatch, verbose, debug):
+        import logging
+        import run
+        if debug:
+            monkeypatch.setenv("LEFTSIZE_DEBUG", "true")
+        else:
+            monkeypatch.delenv("LEFTSIZE_DEBUG", raising=False)
+        run.configure_logging(verbose)
+        return logging.getLogger("run").level, logging.getLogger("botocore").level
+
+    def test_leftsize_debug_alone_enables_debug(self, monkeypatch):
+        import logging
+        assert self._level(monkeypatch, False, True) == (logging.DEBUG, logging.WARNING)
+
+    def test_verbose_enables_debug(self, monkeypatch):
+        import logging
+        assert self._level(monkeypatch, True, False)[0] == logging.DEBUG
+
+    def test_default_is_info(self, monkeypatch):
+        import logging
+        assert self._level(monkeypatch, False, False)[0] == logging.INFO

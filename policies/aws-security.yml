@@ -22,29 +22,69 @@ policies:
       may be exposed in old code, documentation, or compromised systems. Keys
       should be rotated regularly or removed if not actively used.
       
-      Detection criteria:
+      Detection criteria (from the IAM credential report):
       - Access key status: Active
-      - Last used: 90+ days ago
+      - Last used 90+ days ago, or never used and created/rotated 90+ days ago
+      - Both conditions must hold for the same key
       
       Security impact: HIGH - Credential exposure risk
-      Compliance: CIS AWS Foundations 1.12
+      Compliance: CIS AWS Foundations
     
     resource: aws.iam-user
     
     filters:
-      - type: access-key
-        key: Status
-        value: Active
-      - type: access-key
-        key: LastUsedDate
-        op: greater-than
-        value_type: age
-        value: 90
+      # list-access-keys has no last-used date, so use the IAM credential report.
+      # This filter loads the report onto the user as "c7n:credential-report".
+      - type: credential
+        key: access_keys.active
+        value: true
+      # Check each key (max two per user) so "active" and "unused" apply to the same key
+      - or:
+        - and:
+          - type: value
+            key: '"c7n:credential-report".access_keys[0].active'
+            value: true
+          - or:
+            - type: value
+              key: '"c7n:credential-report".access_keys[0].last_used_date'
+              value_type: age
+              op: greater-than
+              value: 90
+            # Never used: fall back to the key's creation/rotation date
+            - and:
+              - type: value
+                key: '"c7n:credential-report".access_keys[0].last_used_date'
+                value: absent
+              - type: value
+                key: '"c7n:credential-report".access_keys[0].last_rotated'
+                value_type: age
+                op: greater-than
+                value: 90
+        - and:
+          - type: value
+            key: '"c7n:credential-report".access_keys[1].active'
+            value: true
+          - or:
+            - type: value
+              key: '"c7n:credential-report".access_keys[1].last_used_date'
+              value_type: age
+              op: greater-than
+              value: 90
+            # Never used: fall back to the key's creation/rotation date
+            - and:
+              - type: value
+                key: '"c7n:credential-report".access_keys[1].last_used_date'
+                value: absent
+              - type: value
+                key: '"c7n:credential-report".access_keys[1].last_rotated'
+                value_type: age
+                op: greater-than
+                value: 90
     
     metadata:
       category: security
       severity: high
-      tier: free
+      tier: pro
   
   - name: leftsize-iam-user-without-mfa
     description: |
@@ -59,7 +99,7 @@ policies:
       - MFA active: false
       
       Security impact: HIGH - Account takeover risk
-      Compliance: CIS AWS Foundations 1.10
+      Compliance: CIS AWS Foundations
     
     resource: aws.iam-user
     
@@ -74,7 +114,7 @@ policies:
     metadata:
       category: security
       severity: high
-      tier: free
+      tier: pro
   
   - name: leftsize-iam-unused-user
     description: |
@@ -84,32 +124,42 @@ policies:
       testing. These orphaned accounts represent security risks if credentials
       are later compromised.
       
-      Detection criteria:
-      - Password not used for 90+ days (if password enabled)
-      - Access keys not used for 90+ days (if any exist)
+      Detection criteria (from the IAM credential report):
+      - User created 90+ days ago
+      - No console sign-in in the last 90 days (or never)
+      - No access key used in the last 90 days (or never)
       
       Security impact: MEDIUM - Orphaned credential risk
-      Compliance: CIS AWS Foundations 1.3
+      Compliance: CIS AWS Foundations
     
     resource: aws.iam-user
     
     filters:
-      # Both password and access keys are old or absent
+      # User is older than 90 days
       - type: credential
-        key: password_last_used
+        key: user_creation_time
         op: greater-than
         value_type: age
         value: 90
-      - type: access-key
-        key: LastUsedDate
-        op: greater-than
-        value_type: age
-        value: 90
+      # Password not used in the last 90 days (never used or no password also count)
+      - not:
+        - type: credential
+          key: password_last_used
+          op: less-than
+          value_type: age
+          value: 90
+      # No access key used in the last 90 days
+      - not:
+        - type: credential
+          key: access_keys.last_used_date
+          op: less-than
+          value_type: age
+          value: 90
     
     metadata:
       category: security
       severity: medium
-      tier: free
+      tier: pro
   
   # ========================================
   # NETWORK MONITORING
@@ -127,7 +177,7 @@ policies:
       - VPC does not have flow logs enabled
       
       Security impact: MEDIUM - Visibility blind spot
-      Compliance: CIS AWS Foundations 3.9
+      Compliance: CIS AWS Foundations
     
     resource: aws.vpc
     
@@ -140,7 +190,7 @@ policies:
     metadata:
       category: security
       severity: medium
-      tier: free
+      tier: pro
   
   # ========================================
   # DATABASE EXPOSURE
@@ -159,7 +209,7 @@ policies:
       - DBInstanceStatus: available
       
       Security impact: CRITICAL - Direct database exposure to internet attacks
-      Compliance: CIS AWS Foundations 2.3.3
+      Compliance: CIS AWS Foundations
     
     resource: aws.rds
     
@@ -174,7 +224,7 @@ policies:
     metadata:
       category: security
       severity: critical
-      tier: free
+      tier: pro
   
   # ========================================
   # S3 AUDIT LOGGING
@@ -189,22 +239,35 @@ policies:
       Without logging, you cannot detect unauthorized access or data exfiltration.
       
       Detection criteria:
-      - S3 bucket without server access logging configured
+      - GetBucketLogging returns no LoggingEnabled block
+      - Buckets whose logging configuration could not be read are skipped
+      - Buckets that look like log destinations are skipped: the name contains
+        log, logs, logging or cloudtrail as a separate word (split on - _ .)
       
-      Security impact: MEDIUM - No audit trail for access
-      Compliance: CIS AWS Foundations 3.6
+      Security impact: LOW - No per-request audit trail for object access
+      Compliance: CIS AWS Foundations
     
     resource: aws.s3
     
     filters:
+      # c7n stores {} when logging is off; the key is missing when the call was denied
+      - type: value
+        key: Logging
+        value: present
       - type: value
         key: Logging
         value: empty
+      # Skip log destination buckets (value regex uses re.match, so anchor with .*)
+      - not:
+          - type: value
+            key: Name
+            op: regex
+            value: '(?i)(.*[-_.])?(logs?|logging|cloudtrail)([-_.].*)?$'
     
     metadata:
       category: security
-      severity: medium
-      tier: free
+      severity: low
+      tier: pro
   
   # ========================================
   # PUBLIC SNAPSHOT/IMAGE EXPOSURE
@@ -227,15 +290,15 @@ policies:
     resource: aws.ebs-snapshot
     
     filters:
-      - type: value
-        key: "CreateVolumePermissions[].Group"
-        value: all
-        op: contains
+      # describe-snapshots has no permissions; cross-account calls
+      # describe-snapshot-attribute and everyone_only keeps only the 'all' group
+      - type: cross-account
+        everyone_only: true
     
     metadata:
       category: security
       severity: critical
-      tier: free
+      tier: pro
   
   - name: leftsize-rds-snapshot-public
     description: |
@@ -254,13 +317,14 @@ policies:
     resource: aws.rds-snapshot
     
     filters:
+      # Only snapshots restorable by 'all' (public), not those shared with specific accounts
       - type: cross-account
-        whitelist: []
+        everyone_only: true
     
     metadata:
       category: security
       severity: critical
-      tier: free
+      tier: pro
   
   - name: leftsize-ami-public
     description: |
@@ -286,4 +350,233 @@ policies:
     metadata:
       category: security
       severity: critical
-      tier: free
+      tier: pro
+
+  - name: leftsize-public-s3-access
+    description: |
+      Find S3 buckets where Block Public Access is not fully on, at bucket or account level.
+
+      With all four Block Public Access settings on (BlockPublicAcls, IgnorePublicAcls,
+      BlockPublicPolicy, RestrictPublicBuckets) a bucket can't be made public by an ACL or
+      bucket policy. A setting counts as on when the bucket or the account turns it on.
+      This finds buckets that could be made public; it doesn't check whether a current
+      ACL or policy actually grants public access.
+
+      Custodian's check-public-block reads the bucket level only, so the account level is
+      combined in run.py after Custodian (POLICY_POST_FILTERS): one read-only s3control
+      GetPublicAccessBlock call per account. Buckets whose setting couldn't be read are
+      skipped; if the account setting can't be read, the bucket settings alone decide.
+
+      Reference: https://docs.aws.amazon.com/AmazonS3/latest/userguide/access-control-block-public-access.html
+    resource: aws.s3
+    
+    filters:
+      # Any of the four bucket-level Block Public Access settings is off or not configured
+      - type: check-public-block
+    metadata:
+      category: security
+      tier: pro
+
+
+  # ========================================
+  # 🔒 NETWORK SECURITY (SECURITY GROUPS)
+  # ========================================
+  
+
+  - name: leftsize-open-security-groups
+    description: |
+      Identify Security Groups with inbound rules exposing sensitive ports to the internet.
+      
+      Inbound rules allowing 0.0.0.0/0 on admin/database ports are a major attack surface.
+      These misconfigurations are often unnecessary and lead to intrusion or data loss.
+      
+      Detection criteria:
+      - Inbound rules from 0.0.0.0/0
+      - Sensitive ports: SSH (22), RDP (3389), SQL (1433, 3306, 5432), Elasticsearch (9200)
+      - Any security group with public access on these ports
+      
+      Security impact: CRITICAL - Direct intrusion risk
+      Compliance: CIS AWS Foundations, PCI-DSS, NIST
+    
+    resource: aws.security-group
+    
+    filters:
+      # Has ingress rules
+      - type: value
+        key: IpPermissions
+        value: not-null
+      
+      # Check for rules allowing access from 0.0.0.0/0 on sensitive ports
+      - or:
+        # SSH (22)
+        - type: ingress
+          Ports: [22]
+          Cidr:
+            value: "0.0.0.0/0"
+        
+        # RDP (3389)
+        - type: ingress
+          Ports: [3389]
+          Cidr:
+            value: "0.0.0.0/0"
+        
+        # SQL Server (1433)
+        - type: ingress
+          Ports: [1433]
+          Cidr:
+            value: "0.0.0.0/0"
+        
+        # MySQL (3306)
+        - type: ingress
+          Ports: [3306]
+          Cidr:
+            value: "0.0.0.0/0"
+        
+        # PostgreSQL (5432)
+        - type: ingress
+          Ports: [5432]
+          Cidr:
+            value: "0.0.0.0/0"
+        
+        # Elasticsearch (9200)
+        - type: ingress
+          Ports: [9200]
+          Cidr:
+            value: "0.0.0.0/0"
+        
+        # MongoDB (27017)
+        - type: ingress
+          Ports: [27017]
+          Cidr:
+            value: "0.0.0.0/0"
+    
+    actions:
+      - type: tag
+        key: 'leftsize-security-issue'
+        value: 'open-security-group'
+      
+      - type: tag
+        key: 'leftsize-severity'
+        value: 'critical'
+      
+      - type: tag
+        key: 'leftsize-compliance'
+        value: 'CIS-AWS-Foundations'
+      
+      - type: tag
+        key: 'leftsize-detected-date'
+        value: '{now:%Y-%m-%d}'
+      
+      - type: tag
+        key: leftsize-open-sg-notify
+        value: 'leftsize-flagged'
+    metadata:
+      category: security
+      tier: pro
+
+  # ========================================
+  # 💿 EBS VOLUME ENCRYPTION
+  # ========================================
+  
+
+  - name: leftsize-unencrypted-ebs-volumes
+    description: |
+      Ensure all EBS volumes have encryption enabled.
+      
+      Unencrypted EBS volumes violate security best practices and can breach regulatory standards.
+      Encryption at rest protects against unauthorized data access.
+      
+      Detection criteria:
+      - EBS volumes without encryption enabled
+      - Both attached and unattached volumes checked
+      
+      Security impact: HIGH - Data exposure risk
+      Compliance: CIS AWS Foundations, ISO 27001, PCI-DSS
+    
+    resource: aws.ebs
+    
+    filters:
+      # Encryption is not enabled
+      - type: value
+        key: Encrypted
+        value: false
+    
+    actions:
+      - type: tag
+        key: 'leftsize-security-issue'
+        value: 'unencrypted-ebs-volume'
+      
+      - type: tag
+        key: 'leftsize-severity'
+        value: 'high'
+      
+      - type: tag
+        key: 'leftsize-compliance'
+        value: 'CIS-AWS-Foundations'
+      
+      - type: tag
+        key: 'leftsize-detected-date'
+        value: '{now:%Y-%m-%d}'
+      
+      - type: tag
+        key: leftsize-unencrypted-ebs-notify
+        value: 'leftsize-flagged'
+    metadata:
+      category: security
+      tier: pro
+
+  # ========================================
+  # 🗄️ RDS DATABASE ENCRYPTION
+  # ========================================
+  
+
+  - name: leftsize-unencrypted-rds-instances
+    description: |
+      Ensure all RDS instances have encryption enabled at rest.
+      
+      Unencrypted databases violate security best practices and regulatory requirements.
+      Encryption protects sensitive data from unauthorized access.
+      
+      Detection criteria:
+      - RDS instances without StorageEncrypted enabled
+      - All database engines checked
+      
+      Security impact: HIGH - Data exposure risk, compliance violation
+      Compliance: CIS AWS Foundations, ISO 27001, PCI-DSS, HIPAA
+    
+    resource: aws.rds
+    
+    filters:
+      # Storage encryption is not enabled
+      - type: value
+        key: StorageEncrypted
+        value: false
+    
+    actions:
+      - type: tag
+        key: 'leftsize-security-issue'
+        value: 'unencrypted-rds-instance'
+      
+      - type: tag
+        key: 'leftsize-severity'
+        value: 'high'
+      
+      - type: tag
+        key: 'leftsize-compliance'
+        value: 'CIS-AWS-Foundations'
+      
+      - type: tag
+        key: 'leftsize-detected-date'
+        value: '{now:%Y-%m-%d}'
+      
+      - type: tag
+        key: leftsize-unencrypted-rds-notify
+        value: 'leftsize-flagged'
+    metadata:
+      category: security
+      tier: pro
+
+  # ========================================
+  # 🏷️ OWNERSHIP TAG COMPLIANCE
+  # ========================================
+  

@@ -9,18 +9,22 @@ policies:
       - type: metric
         metric: 'Percentage CPU'
         aggregation: 'average'
-        timeframe: 7  # 7 days
+        timeframe: 168  # hours (7 days) — c7n-azure metric timeframe is in hours
         interval: 'P1D'  # Daily intervals
         op: 'le' 
         threshold: 5.0  # CPU usage <= 5%
-      - type: value
-        key: 'properties.extended.instanceView.powerState.displayStatus'
-        value: 'VM running'
+      # Power state needs the instance view (one GET per remaining VM, so it runs last)
+      - type: instance-view
+        key: 'statuses[].code'
+        op: intersect
+        value: ['PowerState/running']
     actions:
-      - type: mark-for-op
-        op: stop
-        days: 1
+      - type: tag
         tag: leftsize-idle-vm-stop
+        value: 'leftsize-flagged'
+    metadata:
+      category: cost-optimization
+      tier: free
 
   # ========================================
   # 🌐 APP SERVICE PLANS  
@@ -33,22 +37,18 @@ policies:
       - type: value
         key: 'properties.numberOfSites'
         value: 0
-      # Exclude Free/Shared tiers (they don't cost much anyway)
+      # Exclude Free/Shared tiers and consumption plans (no fixed cost when empty)
       - type: value
         key: 'sku.tier'
         op: 'not-in'
-        value: ['Free', 'Shared']
-      # Only include plans created more than 2 days ago (avoid catching temporary deployments)
-      - type: value
-        key: 'properties.dateCreated'
-        op: 'le'
-        value_type: age
-        value: 2
+        value: ['Free', 'Shared', 'Dynamic', 'FlexConsumption']
     actions:
-      - type: mark-for-op
-        op: delete
-        days: 7
+      - type: tag
         tag: leftsize-empty-asp-delete
+        value: 'leftsize-flagged'
+    metadata:
+      category: cost-optimization
+      tier: free
 
   - name: leftsize-idle-app-service-plan
     description: "Find underutilized App Service Plans with low resource usage"
@@ -63,7 +63,7 @@ policies:
       - type: metric
         metric: 'CpuPercentage'
         aggregation: 'average'
-        timeframe: 7  # 7 days
+        timeframe: 168  # hours (7 days) — c7n-azure metric timeframe is in hours
         interval: 'P1D'  # Daily intervals
         op: 'le'
         threshold: 10.0  # CPU usage <= 10%
@@ -71,46 +71,44 @@ policies:
       - type: metric
         metric: 'MemoryPercentage'
         aggregation: 'average'
-        timeframe: 7  # 7 days
+        timeframe: 168  # hours (7 days) — c7n-azure metric timeframe is in hours
         interval: 'P1D'  # Daily intervals
         op: 'le'
         threshold: 30.0  # Memory usage <= 30%
-      # Exclude Free/Shared tiers (limited scaling options)
+      # Exclude Free/Shared tiers (limited scaling options) and consumption plans (pay per use)
       - type: value
         key: 'sku.tier'
         op: 'not-in'
-        value: ['Free', 'Shared']
+        value: ['Free', 'Shared', 'Dynamic', 'FlexConsumption']
     actions:
-      - type: mark-for-op
-        op: tag
-        days: 3
+      - type: tag
         tag: leftsize-idle-asp-review
+        value: 'leftsize-flagged'
+    metadata:
+      category: cost-optimization
+      tier: free
 
   - name: leftsize-outdated-app-service-plan
-    description: "Find App Service Plans using outdated or inefficient SKUs"
+    description: "App Service Plan is on a Basic or Standard SKU. Premium v3 (P0v3/P1v3/...) gives better price-performance per core; check pricing for your OS and region before migrating."
     resource: azure.appserviceplan
     filters:
-      # Target legacy SKUs that should be upgraded
+      # Basic/Standard SKUs (Free F1 and Shared D1 are not flagged)
       - type: value
         key: 'sku.name'
         op: 'in'
-        value: ['S1', 'S2', 'S3', 'P1v2', 'P2v2', 'P3v2', 'B1', 'B2', 'B3']  # Legacy SKUs
-      # Only include plans that have been running for more than 30 days
-      - type: value
-        key: 'properties.dateCreated'
-        op: 'le'
-        value_type: age
-        value: 30
+        value: ['B1', 'B2', 'B3', 'S1', 'S2', 'S3']
       # Must have apps deployed (active workloads to migrate)
       - type: value
         key: 'properties.numberOfSites'
         op: 'gt'
         value: 0
     actions:
-      - type: mark-for-op
-        op: tag
-        days: 14
+      - type: tag
         tag: leftsize-outdated-asp-upgrade
+        value: 'leftsize-flagged'
+    metadata:
+      category: cost-optimization
+      tier: free
 
   # ========================================
   # 💾 STORAGE & DISKS
@@ -125,7 +123,7 @@ policies:
       # Only flag disks older than 7 days (avoid catching temporary detachments)
       - type: value
         key: 'properties.timeCreated'
-        op: 'le'
+        op: 'ge'
         value_type: age
         value: 7  # Older than 7 days
       # Exclude OS disks (higher risk)
@@ -133,10 +131,12 @@ policies:
         key: 'properties.osType'
         value: null
     actions:
-      - type: mark-for-op
-        op: delete
-        days: 30
+      - type: tag
         tag: leftsize-unattached-disk-delete
+        value: 'leftsize-flagged'
+    metadata:
+      category: cost-optimization
+      tier: free
 
   # ========================================
   # 🌐 NETWORKING
@@ -145,26 +145,37 @@ policies:
     description: "Find unused public IP addresses that can be released"
     resource: azure.publicip
     filters:
-      # Not attached to any resource
+      # Not attached to any resource: no IP configuration (NIC, LB, gateway,
+      # Bastion, firewall), no NAT gateway and no cross-region LB frontend
       - type: value
         key: 'properties.ipConfiguration'
+        value: null
+      - type: value
+        key: 'properties.natGateway'
+        value: null
+      - type: value
+        key: 'properties.linkedPublicIPAddress'
         value: null
       # Only flag Static IPs — Dynamic IPs are free when unassociated
       - type: value
         key: 'properties.publicIPAllocationMethod'
         op: 'eq'
         value: 'Static'
-      # Only flag IPs older than 3 days
+      # IPv4 only: public IPv6 addresses (and prefixes) are free in Azure.
+      # An absent version means IPv4 (the API default).
+      # https://learn.microsoft.com/azure/virtual-network/ip-services/ipv6-overview#pricing
       - type: value
-        key: 'properties.timeCreated'
-        op: 'le'
-        value_type: age
-        value: 3
+        key: 'properties.publicIPAddressVersion'
+        value_type: normalize
+        op: ne
+        value: ipv6
     actions:
-      - type: mark-for-op
-        op: delete
-        days: 14
+      - type: tag
         tag: leftsize-unused-ip-delete
+        value: 'leftsize-flagged'
+    metadata:
+      category: cost-optimization
+      tier: free
 
   # ========================================
   # ⚖️ LOAD BALANCERS
@@ -173,31 +184,44 @@ policies:
     description: "Find Azure Load Balancers with no active backend pools or targets"
     resource: azure.loadbalancer
     filters:
-      # Load balancer has no backend pools configured
-      - or:
-        - type: value
-          key: 'properties.backendAddressPools'
-          value: []
-        # Or backend pools exist but have no IP configurations (no VMs/resources attached)
-        - type: value
-          key: 'properties.backendAddressPools[].properties.backendIPConfigurations'
-          value: []
-      # Load balancer is older than 7 days (avoid catching temporary deployments)
+      # No backend members at all: neither NIC-based (backendIPConfigurations) nor
+      # IP-based (loadBalancerBackendAddresses) pool members. Also matches an LB without pools.
       - type: value
-        key: 'properties.timeCreated'
-        op: 'le'
-        value_type: age
-        value: 7
-      # Exclude Basic SKU if in production (often used for testing)
+        key: "length(properties.backendAddressPools[].properties.backendIPConfigurations[] || `[]`)"
+        value: 0
       - type: value
-        key: 'tags.environment'
-        op: 'not-in'
-        value: ['prod', 'production']
+        key: "length(properties.backendAddressPools[].properties.loadBalancerBackendAddresses[] || `[]`)"
+        value: 0
+      # Not tagged as production (tag values compared case-insensitively)
+      - not:
+          - or:
+            - type: value
+              key: 'tags.Environment'
+              value_type: normalize
+              op: 'in'
+              value: ['prod', 'production', 'prd']
+            - type: value
+              key: 'tags.environment'
+              value_type: normalize
+              op: 'in'
+              value: ['prod', 'production', 'prd']
+            - type: value
+              key: 'tags.Env'
+              value_type: normalize
+              op: 'in'
+              value: ['prod', 'production', 'prd']
+            - type: value
+              key: 'tags.env'
+              value_type: normalize
+              op: 'in'
+              value: ['prod', 'production', 'prd']
     actions:
-      - type: mark-for-op
-        op: delete
-        days: 14
+      - type: tag
         tag: leftsize-inactive-lb-delete
+        value: 'leftsize-flagged'
+    metadata:
+      category: cost-optimization
+      tier: free
 
   # ========================================
   # 💰 COST OPTIMIZATION - Advanced Rules
@@ -212,10 +236,6 @@ policies:
       - type: value
         key: 'properties.storageProfile.osDisk.osType'
         value: 'Windows'
-      # Running VMs only
-      - type: value
-        key: 'properties.extended.instanceView.powerState.displayStatus'
-        value: 'VM running'
       # No Hybrid Benefit configured
       - or:
         - type: value
@@ -225,63 +245,55 @@ policies:
           key: 'properties.licenseType'
           op: 'not-in'
           value: ['Windows_Server', 'Windows_Client']
+      # Power state needs the instance view (one GET per remaining VM, so it runs last)
+      - type: instance-view
+        key: 'statuses[].code'
+        op: intersect
+        value: ['PowerState/running']
     actions:
-      - type: mark-for-op
-        op: tag
-        days: 7
+      - type: tag
         tag: leftsize-hybrid-benefit-review
+        value: 'leftsize-flagged'
+    metadata:
+      category: cost-optimization
+      tier: free
 
   # VM Outdated Series - 10-20% savings + better performance
-  - name: leftsize-vm-outdated-series
-    description: "Find VMs using outdated series (v2/v3/v4) when v5/v6 available"
-    resource: azure.vm
-    filters:
-      # Running VMs only
-      - type: value
-        key: 'properties.extended.instanceView.powerState.displayStatus'
-        value: 'VM running'
-      # Match older VM series (v2, v3, v4)
-      - type: value
-        key: 'properties.hardwareProfile.vmSize'
-        op: 'regex'
-        value: 'Standard_(D|E|F|L|M)[0-9]+[a-z]*s?_v[234]$'
-    actions:
-      - type: mark-for-op
-        op: tag
-        days: 14
-        tag: leftsize-vm-series-upgrade
-
   # VM Scheduled Shutdown - 30-70% savings for non-prod
   # Note: Only checks for non-prod tags on running VMs. Cannot verify auto-shutdown
   # configuration (Microsoft.DevTestLab/schedules) with Cloud Custodian VM filters.
   # Template instructs users to check and configure auto-shutdown.
   - name: leftsize-vm-scheduled-shutdown-missing
-    description: "Find running non-production VMs that should have auto-shutdown configured"
+    description: |
+      Find running non-production VMs without an enabled auto-shutdown schedule.
+
+      Non-production is decided per resource by classify_environment in run.py (after
+      Custodian): environment tags on the resource or its resource group, then words
+      in the resource or resource group name (acc, test, dev, uat, staging, ...), then
+      a resource group suffix such as -A or -T, then the AWS account name/alias or Azure
+      subscription name/tags (one account per environment). Any production signal wins;
+      resources without positive non-production evidence are never reported.
+
+      Auto-shutdown is a separate resource (Microsoft.DevTestLab/schedules, named
+      shutdown-computevm-<vm>, taskType ComputeVmShutdownTask) that Custodian can't
+      link to a VM, so that check runs in run.py after Custodian (POLICY_POST_FILTERS):
+      one read-only Resource Graph query per subscription. If the query fails, no VM
+      of that subscription is reported. Other schedulers (Azure Automation Start/Stop,
+      Logic Apps, Functions) are not visible.
     resource: azure.vm
     filters:
-      # Running VMs only
-      - type: value
-        key: 'properties.extended.instanceView.powerState.displayStatus'
-        value: 'VM running'
-      # Non-production environments (by tag)
-      - or:
-        - type: value
-          key: 'tags.environment'
-          op: 'in'
-          value: ['dev', 'development', 'test', 'testing', 'staging', 'qa', 'sandbox']
-        - type: value
-          key: 'tags.Environment'
-          op: 'in'
-          value: ['dev', 'development', 'test', 'testing', 'staging', 'qa', 'sandbox']
-        - type: value
-          key: 'tags.env'
-          op: 'in'
-          value: ['dev', 'development', 'test', 'testing', 'staging', 'qa', 'sandbox']
+      # Power state needs the instance view (one GET per remaining VM, so it runs last)
+      - type: instance-view
+        key: 'statuses[].code'
+        op: intersect
+        value: ['PowerState/running']
     actions:
-      - type: mark-for-op
-        op: tag
-        days: 7
+      - type: tag
         tag: leftsize-auto-shutdown-review
+        value: 'leftsize-flagged'
+    metadata:
+      category: cost-optimization
+      tier: free
 
   # Old Snapshots - review for cleanup
   # Note: Only checks age >30 days. Cannot verify whether source disk still exists
@@ -293,14 +305,21 @@ policies:
       # Snapshots older than 30 days
       - type: value
         key: 'properties.timeCreated'
-        op: 'le'
+        op: 'ge'
         value_type: age
         value: 30
+      # Skip snapshots made by the AKS disk CSI driver (VolumeSnapshots, e.g. from
+      # Velero or another Kubernetes backup tool): their lifecycle belongs to Kubernetes
+      - type: value
+        key: 'tags."k8s-azure-created-by"'
+        value: absent
     actions:
-      - type: mark-for-op
-        op: delete
-        days: 30
+      - type: tag
         tag: leftsize-snapshot-cleanup
+        value: 'leftsize-flagged'
+    metadata:
+      category: cost-optimization
+      tier: free
 
   # Storage Suboptimal Tier - 50%+ storage savings
   - name: leftsize-storage-suboptimal-tier
@@ -314,7 +333,7 @@ policies:
       # Account older than 90 days (established usage patterns)
       - type: value
         key: 'properties.creationTime'
-        op: 'le'
+        op: 'ge'
         value_type: age
         value: 90
       # Only GPv2 accounts (support tiering)
@@ -322,127 +341,115 @@ policies:
         key: 'kind'
         op: 'in'
         value: ['StorageV2', 'BlobStorage']
+      # Low transaction volume over 30 days (infrequently accessed)
+      - type: metric
+        metric: 'Transactions'
+        aggregation: 'total'
+        timeframe: 720  # hours (30 days)
+        interval: 'P1D'
+        op: 'le'
+        threshold: 100.0
     actions:
-      - type: mark-for-op
-        op: tag
-        days: 14
+      - type: tag
         tag: leftsize-storage-tier-review
+        value: 'leftsize-flagged'
+    metadata:
+      category: cost-optimization
+      tier: free
 
   # VM ARM Architecture - 30-50% savings with ARM-based VMs
   - name: leftsize-vm-arm-architecture
-    description: "Find VMs not using ARM-based sizes (Dpsv5/Epsv5) for cost savings"
+    description: "Find Linux VMs on x86 D/E-series sizes (v3-v5) that could move to Arm64 sizes (Dpsv5/Epsv5/Dpsv6)"
     resource: azure.vm
     filters:
-      # Running VMs only
-      - type: value
-        key: 'properties.extended.instanceView.powerState.displayStatus'
-        value: 'VM running'
       # Target x86 D/E-series VMs (v3/v4/v5) that could use ARM alternatives
       # These are VMs like Standard_D4s_v5, Standard_E8s_v4, etc.
       - type: value
         key: 'properties.hardwareProfile.vmSize'
         op: 'regex'
-        value: 'Standard_(D|E)[0-9]+[a-z]*s?_v[345]$'
-      # Exclude VMs already using ARM-based sizes (Dps/Eps series)
+        value: '^Standard_(D|E)[0-9]+[a-z]*s?_v[345]$'
+      # Exclude VMs already using ARM-based sizes (e.g. Standard_D4ps_v5, Standard_E8pds_v5)
       - not:
         - type: value
           key: 'properties.hardwareProfile.vmSize'
           op: 'regex'
-          value: 'Standard_(D|E)p[ld]*s_v5'
+          value: '^Standard_(D|E)[0-9]+p[ld]*s_v[56]$'
+      # Arm64 sizes don't run Windows Server, so only Linux VMs are candidates
+      - type: value
+        key: 'properties.storageProfile.osDisk.osType'
+        value: 'Linux'
+      # Power state needs the instance view (one GET per remaining VM, so it runs last)
+      - type: instance-view
+        key: 'statuses[].code'
+        op: intersect
+        value: ['PowerState/running']
     actions:
-      - type: mark-for-op
-        op: tag
-        days: 14
+      - type: tag
         tag: leftsize-arm-architecture-review
+        value: 'leftsize-flagged'
+    metadata:
+      category: cost-optimization
+      tier: free
 
   # SQL Business Critical Tier in Non-Prod - 60%+ savings
   - name: leftsize-sql-business-critical-nonprod
-    description: "Find non-production SQL databases using expensive Business Critical tier"
+    description: |
+      Find non-production Azure SQL databases (7+ days old) on the Business Critical tier.
+
+      Non-production is decided per resource by classify_environment in run.py (after
+      Custodian): environment tags on the resource or its resource group, then words
+      in the resource or resource group name (acc, test, dev, uat, staging, ...), then
+      a resource group suffix such as -A or -T, then the AWS account name/alias or Azure
+      subscription name/tags (one account per environment). Any production signal wins;
+      resources without positive non-production evidence are never reported.
     resource: azure.sql-database
     filters:
       # Business Critical tier
       - type: value
         key: 'sku.tier'
         value: 'BusinessCritical'
-      # Non-production environments (by tag)
-      - or:
-        - type: value
-          key: 'tags.environment'
-          op: 'in'
-          value: ['dev', 'development', 'test', 'testing', 'staging', 'qa', 'sandbox']
-        - type: value
-          key: 'tags.Environment'
-          op: 'in'
-          value: ['dev', 'development', 'test', 'testing', 'staging', 'qa', 'sandbox']
-        - type: value
-          key: 'tags.env'
-          op: 'in'
-          value: ['dev', 'development', 'test', 'testing', 'staging', 'qa', 'sandbox']
       # Database older than 7 days (not a new deployment)
       - type: value
         key: 'properties.creationDate'
-        op: 'le'
+        op: 'ge'
         value_type: age
         value: 7
+    # NOTE: azure.sql-database does not support the 'tag' action in c7n.
+    # LeftSize runs custodian in --dry-run mode and reports matched resources,
+    # so this detection policy intentionally has no actions block.
+    metadata:
+      category: cost-optimization
+      severity: medium
+      tier: free
 
   # Stopped VMs with Storage Costs - Often overlooked costs
   - name: leftsize-stopped-vm-storage-costs
-    description: "Find stopped/deallocated VMs still incurring storage costs for premium disks"
+    description: "Find VMs stopped or deallocated for 30+ days that still incur disk costs (and compute costs if stopped but not deallocated)"
     resource: azure.vm
     filters:
-      # VM is deallocated (not running, not charged for compute)
-      - type: value
-        key: 'properties.extended.instanceView.powerState.displayStatus'
-        op: 'in'
-        value: ['VM deallocated', 'VM stopped']
-      # VM has been stopped for more than 30 days
-      - type: value
-        key: 'properties.extended.instanceView.powerState.time'
-        op: 'le'
+      # Power state needs the instance view (one GET per remaining VM, so it runs last)
+      - type: instance-view
+        key: 'statuses[].code'
+        op: intersect
+        value: ['PowerState/deallocated', 'PowerState/stopped']
+      # Approximation: the instance view has no power-state timestamp, so use the time of the
+      # last successful provisioning operation (the stop/deallocate) as 'stopped since'
+      - type: instance-view
+        key: "statuses[?starts_with(code, 'ProvisioningState/')].time | [0]"
+        op: 'ge'
         value_type: age
         value: 30
     actions:
-      - type: mark-for-op
-        op: tag
-        days: 7
+      - type: tag
         tag: leftsize-stopped-vm-review
+        value: 'leftsize-flagged'
+    metadata:
+      category: cost-optimization
+      tier: free
 
   # ========================================
   # 💾 DISK & STORAGE OPTIMIZATION
   # ========================================
-
-  # Disk Performance Plus - Free 2x IOPS/throughput boost
-  - name: leftsize-disk-performance-plus-missing
-    description: "Find Premium/Standard SSD disks 513+ GiB not using Performance Plus (free 2x boost)"
-    resource: azure.disk
-    filters:
-      # Only attached disks (in-use)
-      - type: value
-        key: 'properties.diskState'
-        value: 'Attached'
-      # Premium SSD or Standard SSD
-      - type: value
-        key: 'sku.name'
-        op: 'in'
-        value: ['Premium_LRS', 'Premium_ZRS', 'StandardSSD_LRS', 'StandardSSD_ZRS']
-      # Disk size >= 513 GiB (Performance Plus eligible)
-      - type: value
-        key: 'properties.diskSizeGB'
-        op: 'gte'
-        value: 513
-      # Performance Plus not enabled (burstingEnabled is false or absent)
-      - or:
-        - type: value
-          key: 'properties.burstingEnabled'
-          value: false
-        - type: value
-          key: 'properties.burstingEnabled'
-          value: null
-    actions:
-      - type: mark-for-op
-        op: tag
-        days: 7
-        tag: leftsize-performance-plus-review
 
   # ========================================
   # 🗄️ SQL DATABASE OPTIMIZATION
@@ -452,24 +459,32 @@ policies:
   # Note: Using armresource since azure.sql-elasticpool is not a registered Cloud Custodian resource type.
   # ARM list response does not include database count, so we flag old pools for manual review.
   - name: leftsize-sql-elastic-pool-empty
-    description: "Find SQL Elastic Pools older than 7 days that should be reviewed for emptiness"
+    description: "Find SQL Elastic Pools that held no databases at any point in the last 7 days"
     resource: azure.armresource
     filters:
       # Target SQL Elastic Pool resource type
       - type: resource-type
         values:
           - Microsoft.Sql/servers/elasticPools
-      # Pool has been running for more than 7 days (not newly created)
-      - type: value
-        key: 'properties.creationDate'
+      # armresource comes from resources.list(), which returns no `properties`,
+      # so emptiness is read from Azure Monitor instead: data space allocated by
+      # the pool's databases is 0 only when the pool has no databases. No data
+      # points (no databases ever) count as 0; a failed metrics call doesn't match.
+      - type: metric
+        metric: 'allocated_data_storage'
+        aggregation: 'maximum'
+        timeframe: 168  # hours (7 days)
+        interval: 'P1D'
         op: 'le'
-        value_type: age
-        value: 7
+        threshold: 0
+        no_data_action: to_zero
     actions:
-      - type: mark-for-op
-        op: delete
-        days: 14
+      - type: tag
         tag: leftsize-empty-elastic-pool-delete
+        value: 'leftsize-flagged'
+    metadata:
+      category: cost-optimization
+      tier: free
 
   # SQL Hybrid Benefit Missing - Up to 40% savings
   # Note: azure.sql-database doesn't support tag/mark-for-op, using notify action
@@ -477,11 +492,22 @@ policies:
     description: "Find Azure SQL databases not using Azure Hybrid Benefit (up to 40% savings)"
     resource: azure.sql-database
     filters:
-      # vCore-based pricing (Hybrid Benefit only applies to vCore)
+      # Provisioned vCore only. Hybrid Benefit doesn't apply to DTU tiers or to
+      # serverless (GP_S_*), and isn't available for new Hyperscale databases
+      # since Dec 2023 (existing ones only until Dec 2026).
       - type: value
         key: 'sku.tier'
         op: 'in'
-        value: ['GeneralPurpose', 'BusinessCritical', 'Hyperscale']
+        value: ['GeneralPurpose', 'BusinessCritical']
+      - not:
+        - type: value
+          key: 'sku.name'
+          op: 'regex'
+          value: '^GP_S_'
+      # Pooled databases get their license type from the elastic pool
+      - type: value
+        key: 'properties.elasticPoolId'
+        value: absent
       # License type is not BasePrice (Hybrid Benefit)
       - or:
         - type: value
@@ -495,6 +521,12 @@ policies:
         key: 'name'
         op: 'ne'
         value: 'master'
+    # NOTE: azure.sql-database does not support the 'tag' action in c7n.
+    # Detection-only policy; runner reports matched resources in --dry-run mode.
+    metadata:
+      category: cost-optimization
+      severity: medium
+      tier: free
 
   # ========================================
   # 🐳 CONTAINER REGISTRY OPTIMIZATION
@@ -503,14 +535,19 @@ policies:
   # Azure Container Registry without retention policy
   - name: leftsize-acr-no-lifecycle-policy
     description: |
-      Identifies Azure Container Registries without retention policies configured.
-      Without retention policies, old images accumulate indefinitely.
-      Similar to ECR, adding cleanup rules typically saves 50-90% on registry storage.
-      
-      ACR charges vary by SKU: Basic $0.167/day, Standard $0.667/day, Premium $1.667/day
+      Identifies Premium Azure Container Registries without the retention policy
+      for untagged manifests enabled. Without it (or a scheduled `acr purge`),
+      untagged manifests accumulate and add to registry storage.
+      The retention policy is a preview feature and only available on Premium.
+
+      ACR list prices vary by SKU: Basic $0.167/day, Standard $0.667/day, Premium $1.667/day
       plus $0.003/GB/day for storage beyond included amounts.
     resource: azure.container-registry
     filters:
+      # Retention policy can only be enabled on Premium registries
+      - type: value
+        key: sku.tier
+        value: Premium
       # Retention policy is not enabled
       - or:
         - type: value
@@ -523,7 +560,7 @@ policies:
     metadata:
       category: cost-optimization
       severity: medium
-      tier: pro
+      tier: free
 
   # ========================================
   # 💰 COST OPTIMIZATION - Phase 2
@@ -531,26 +568,31 @@ policies:
 
   # Idle Application Gateways - $200-500/month waste
   - name: leftsize-app-gateway-idle
-    description: "Find Application Gateways with no backend pools or zero request traffic"
+    description: "Find running Application Gateways whose backend pools have no targets"
     resource: azure.application-gateway
     filters:
-      # Gateway has no backend pools configured, or all pools are empty
-      - or:
-        - type: value
-          key: 'properties.backendAddressPools'
-          value: []
-        - type: value
-          key: 'properties.backendAddressPools[].properties.backendAddresses'
-          value: []
-      # Gateway is older than 7 days (avoid catching new deployments)
+      # No backend targets in any pool: neither addresses (IP/FQDN) nor NIC
+      # IP configurations. Also matches a gateway without pools.
+      - type: value
+        key: "length(properties.backendAddressPools[].properties.backendAddresses[] || `[]`)"
+        value: 0
+      - type: value
+        key: "length(properties.backendAddressPools[].properties.backendIPConfigurations[] || `[]`)"
+        value: 0
       - type: value
         key: 'properties.provisioningState'
         value: 'Succeeded'
+      # A stopped gateway isn't billed
+      - type: value
+        key: 'properties.operationalState'
+        value: 'Running'
     actions:
-      - type: mark-for-op
-        op: tag
-        days: 14
+      - type: tag
         tag: leftsize-app-gateway-idle-review
+        value: 'leftsize-flagged'
+    metadata:
+      category: cost-optimization
+      tier: free
 
   # Underutilized SQL Elastic Pools - 50%+ savings by downsizing
   # DISABLED: azure.sql-elasticpool is not a registered Cloud Custodian resource type.
@@ -564,7 +606,7 @@ policies:
   #     - type: metric
   #       metric: 'dtu_consumption_percent'
   #       aggregation: 'average'
-  #       timeframe: 14
+  #       timeframe: 336  # hours (14 days)
   #       interval: 'P1D'
   #       op: 'le'
   #       threshold: 20.0
@@ -587,7 +629,7 @@ policies:
       - type: metric
         metric: 'usedmemorypercentage'
         aggregation: 'average'
-        timeframe: 14
+        timeframe: 336  # hours (14 days)
         interval: 'P1D'
         op: 'le'
         threshold: 20.0
@@ -596,60 +638,59 @@ policies:
         key: 'properties.provisioningState'
         value: 'Succeeded'
     actions:
-      - type: mark-for-op
-        op: tag
-        days: 14
+      - type: tag
         tag: leftsize-redis-downsize-review
+        value: 'leftsize-flagged'
+    metadata:
+      category: cost-optimization
+      tier: free
 
   # ========================================
   # 💰 COST OPTIMIZATION - Phase 3 (New Rules)
   # ========================================
 
-  # Z1: Disks Attached to Deallocated VMs - Review candidate list
-  # Note: This is a REVIEW rule. Cloud Custodian azure.disk does not support
-  # cross-resource joins to query VM deallocation state. This policy flags
-  # attached disks >128GB for manual correlation with deallocated VMs.
+  # Z1: Disks Attached to Deallocated VMs
+  # Azure reports diskState 'Reserved' for a disk attached to a stopped
+  # (deallocated) VM. LastOwnershipUpdateTime is set when the VM was
+  # deallocated or started; older disks may not have it.
   - name: leftsize-disk-attached-to-deallocated-vm
     description: |
-      Find attached managed disks (>128GB) that should be reviewed for VM deallocation.
-      Disks attached to deallocated VMs still incur storage costs. This rule flags
-      larger attached disks as review candidates; correlate with your VM inventory
-      to identify disks on deallocated VMs.
+      Find managed disks attached to a VM that has been deallocated for at least
+      7 days. The VM's compute isn't billed while deallocated, but its disks are.
     resource: azure.disk
     filters:
-      # Disk is attached (managedBy is not null)
-      - type: value
-        key: 'managedBy'
-        op: not-equal
-        value: null
-      # Disk state is Attached
+      # Attached to a stopped (deallocated) VM
       - type: value
         key: 'properties.diskState'
-        value: 'Attached'
-      # Flag larger disks (>128GB) as candidates
-      - type: value
-        key: 'properties.diskSizeGB'
-        op: greater-than
-        value: 128
-      # Disk is older than 30 days
-      - type: value
-        key: 'properties.timeCreated'
-        op: 'le'
-        value_type: age
-        value: 30
+        value: 'Reserved'
+      # Deallocated for 7+ days (skip VMs stopped overnight by a schedule)
+      - or:
+        - type: value
+          key: 'properties.LastOwnershipUpdateTime'
+          op: 'ge'
+          value_type: age
+          value: 7
+        - and:
+          - type: value
+            key: 'properties.LastOwnershipUpdateTime'
+            value: absent
+          - type: value
+            key: 'properties.timeCreated'
+            op: 'ge'
+            value_type: age
+            value: 7
     actions:
-      - type: mark-for-op
-        op: tag
-        days: 14
+      - type: tag
         tag: leftsize-disk-deallocated-vm-review
+        value: 'leftsize-flagged'
     metadata:
       category: cost-optimization
       severity: medium
-      tier: pro
+      tier: free
 
   # Z4: Overprovisioned Azure SQL Database - Low DTU utilization
   - name: leftsize-azure-sql-overprovisioned
-    description: "Find Azure SQL Databases with low DTU/vCore consumption over 14 days"
+    description: "Find DTU-model Azure SQL Databases with low DTU consumption over 14 days"
     resource: azure.sql-database
     filters:
       # Exclude system database
@@ -657,13 +698,20 @@ policies:
         key: 'name'
         op: ne
         value: 'master'
+      # Single databases only; pooled databases are sized at the pool level
+      - type: value
+        key: 'properties.elasticPoolId'
+        value: absent
+      # dtu_consumption_percent is only emitted for DTU-model databases
+      # (vCore databases have no data and are skipped)
       # Low DTU consumption over 14 days
       - type: metric
         metric: 'dtu_consumption_percent'
         aggregation: 'average'
         op: 'le'
         threshold: 20.0
-        timeframe: 336  # 14 days in hours
+        timeframe: 336  # hours (14 days)
+        interval: 'P1D'
       # Database is in running state
       - type: value
         key: 'properties.status'
@@ -671,7 +719,7 @@ policies:
     metadata:
       category: cost-optimization
       severity: medium
-      tier: pro
+      tier: free
 
   # Z16: Cosmos DB Overprovisioned Throughput - Low RU consumption
   - name: leftsize-cosmos-overprovisioned-throughput
@@ -687,17 +735,612 @@ policies:
         aggregation: 'average'
         op: 'le'
         threshold: 30.0
-        timeframe: 336  # 14 days in hours
+        timeframe: 336  # hours (14 days)
+        interval: 'P1D'
       # Account is in running state
       - type: value
         key: 'properties.provisioningState'
         value: 'Succeeded'
+      # Serverless accounts have no provisioned throughput to reduce
+      - not:
+        - type: value
+          key: 'properties.capabilities[].name'
+          op: intersect
+          value: ['EnableServerless']
     actions:
-      - type: mark-for-op
-        op: tag
-        days: 14
+      - type: tag
         tag: leftsize-cosmos-overprovisioned-review
+        value: 'leftsize-flagged'
     metadata:
       category: cost-optimization
       severity: medium
-      tier: pro
+      tier: free
+
+  # ========================================
+  # 💶 REGIONAL PRICE CHANGES
+  # ========================================
+  # Microsoft announced (Oct 2026) that from 1 February 2027 prices for
+  # specific VM series and Storage services increase by 8-17% in seven
+  # regions. Region → ARM name → increase:
+  #   EU West (Amsterdam)        westeurope      +9%
+  #   EU North (Dublin)          northeurope     +17%
+  #   France Central             francecentral   +11%
+  #   France South               francesouth     +11%
+  #   Norway East                norwayeast      +9%
+  #   Norway West                norwaywest      +9%
+  #   Southeast Asia (Singapore) southeastasia   +8%
+
+  - name: leftsize-vm-regional-price-increase-2027
+    description: |
+      Find VMs in regions with a price increase on 1 February 2027 (8-17%)
+      whose size is NOT in one of the series Microsoft excluded from the update.
+
+      Excluded series (not flagged):
+      - v1: Bv1, D, Ds, F, Fs, G, Gs, L, NP, HC
+      - v2: Av2, Amv2, Dv2, Dsv2, Fsv2, Lsv2
+      - v7 (Intel only): Dsv7, Ddsv7, Dlsv7, Dldsv7, Esv7, Edsv7
+
+      AMD/Arm v7 sizes (e.g. Dasv7, Eadsv7) are NOT excluded and are flagged.
+      The size regex was checked against `az vm list-skus` output for the
+      affected regions. It's case-insensitive and allows constrained-core
+      (-N) and _Promo suffixes.
+    resource: azure.vm
+    filters:
+      - type: value
+        key: 'location'
+        value_type: normalize
+        op: 'in'
+        value:
+          - 'westeurope'
+          - 'northeurope'
+          - 'francecentral'
+          - 'francesouth'
+          - 'norwayeast'
+          - 'norwaywest'
+          - 'southeastasia'
+      # Skip the series that Microsoft excluded from the price update
+      - not:
+          - type: value
+            key: 'properties.hardwareProfile.vmSize'
+            op: 'regex'
+            value: '^Standard_(B\d+(ls|s|ms)|DS?\d+|F\d+s?|GS?\d+(-\d+)?|L\d+s|NP\d+s|HC\d+(-\d+)?rs|A\d+m?_v2|DS?\d+(-\d+)?_v2(_Promo)?|F\d+s_v2|L\d+s_v2|D\d+(s|ds|ls|lds)_v7|E\d+(-\d+)?(s|ds)_v7)$'
+      # Power state needs the instance view (one GET per remaining VM, so it runs last)
+      - type: instance-view
+        key: 'statuses[].code'
+        op: intersect
+        value: ['PowerState/running', 'PowerState/stopped', 'PowerState/starting']
+    metadata:
+      category: cost-optimization
+      severity: medium
+      tier: free
+
+  - name: leftsize-storage-regional-price-increase-2027
+    description: |
+      Find storage accounts in regions with a price increase on 1 February 2027.
+
+      Microsoft excluded legacy and transaction-based meters (General Block
+      Blob, Standard Page Blob, Queues, Tables, Transaction Optimized Files,
+      Change Feed, Blob Features, bandwidth, etc.). The capacity meters of
+      GPv2 / Blob / Premium block blob / Premium files accounts are not on the
+      exclusion list, so these account kinds are flagged. GPv1 ('Storage')
+      accounts are skipped because their block blob and page blob meters are
+      excluded.
+    resource: azure.storage
+    filters:
+      - type: value
+        key: 'location'
+        value_type: normalize
+        op: 'in'
+        value:
+          - 'westeurope'
+          - 'northeurope'
+          - 'francecentral'
+          - 'francesouth'
+          - 'norwayeast'
+          - 'norwaywest'
+          - 'southeastasia'
+      - type: value
+        key: 'kind'
+        op: 'in'
+        value: ['StorageV2', 'BlobStorage', 'BlockBlobStorage', 'FileStorage']
+    metadata:
+      category: cost-optimization
+      severity: low
+      tier: free
+
+  # Idle Azure Bastion - billed per hour whether or not anyone connects
+  - name: leftsize-bastion-idle
+    description: |
+      Find Azure Bastion hosts (Basic, Standard, Premium) with no sessions in
+      the last 7 days. Bastion is billed per hour while deployed (westeurope
+      list price: Basic $0.19/h, Standard $0.29/h, Premium $0.45/h, about
+      $139, $212 and $329 a month), regardless of use. The Developer SKU is
+      free and is not flagged.
+    resource: azure.bastion-host
+    filters:
+      - type: value
+        key: 'sku.name'
+        value_type: normalize
+        op: 'in'
+        value: ['basic', 'standard', 'premium']
+      - type: value
+        key: 'properties.provisioningState'
+        value: 'Succeeded'
+      # `sessions` is only published at PT5M/PT15M grain and supports Total
+      # and Average aggregation. No data points (nobody connected) count as
+      # 0; a failed metrics call doesn't match.
+      - type: metric
+        metric: 'sessions'
+        aggregation: 'total'
+        timeframe: 168  # hours (7 days)
+        interval: 'PT15M'
+        op: 'le'
+        threshold: 0
+        no_data_action: to_zero
+    metadata:
+      category: cost-optimization
+      severity: medium
+      tier: free
+
+  # Azure Machine Learning compute clusters that keep nodes when no job runs
+  - name: leftsize-ml-compute-cluster-min-nodes
+    description: |
+      Find Azure Machine Learning compute clusters (AmlCompute) with a minimum
+      node count above 0. A cluster never scales below its minimum, so those
+      nodes stay allocated, and billed at the VM price, while no job runs.
+      Azure Machine Learning adds no charge of its own: a cluster costs what its
+      VMs cost (Standard_DS3_v2, Linux, eastus: $0.293/h, about $214 a month per
+      node). With a minimum of 0 the cluster scales to zero after the idle time
+      before scale-down (default 120 seconds); the only cost is that the first
+      job waits for a node to start.
+
+      All environments: clusters run batch training and pipeline jobs, where a
+      few minutes' start-up rarely matters; real-time inference runs on online
+      endpoints, not on clusters. Only clusters in provisioning state Succeeded.
+      One finding per cluster (its ARM id is the compute's).
+
+      Reference: https://learn.microsoft.com/azure/machine-learning/how-to-create-attach-compute-cluster
+      Reference: https://azure.microsoft.com/pricing/details/machine-learning/
+    resource: azure.machine-learning-compute
+    filters:
+      - type: value
+        key: 'properties.computeType'
+        value: 'AmlCompute'
+      - type: value
+        key: 'properties.provisioningState'
+        value: 'Succeeded'
+      - type: value
+        key: 'properties.properties.scaleSettings.minNodeCount'
+        value_type: integer
+        op: gt
+        value: 0
+    metadata:
+      category: cost-optimization
+      severity: medium
+      tier: free
+
+  # Azure Machine Learning compute instances that run until someone stops them
+  - name: leftsize-ml-compute-instance-no-idle-shutdown
+    description: |
+      Find running Azure Machine Learning compute instances with no idle
+      shutdown (idleTimeBeforeShutdown) and no enabled stop schedule. A compute
+      instance is billed at its VM price while it runs, used or not, until
+      someone stops it. Idle shutdown stops it after 15 minutes to 3 days
+      without notebooks, terminals, jobs, VS Code connections or custom
+      applications.
+
+      All environments: a compute instance is a personal development
+      workstation, not a production host. Only state Running (JobRunning,
+      stopped and failed instances are skipped). An instance whose properties
+      can't be read is skipped, never reported as missing a shutdown.
+      One finding per compute instance.
+
+      Reference: https://learn.microsoft.com/azure/machine-learning/how-to-create-compute-instance#configure-idle-shutdown
+    resource: azure.machine-learning-compute
+    filters:
+      - type: value
+        key: 'properties.computeType'
+        value: 'ComputeInstance'
+      - type: value
+        key: 'properties.properties.state'
+        value: 'Running'
+      - type: no-idle-shutdown
+    metadata:
+      category: cost-optimization
+      severity: medium
+      tier: free
+
+  # SFTP enabled on a storage account - flat hourly charge, used or not
+  - name: leftsize-storage-sftp-enabled
+    description: |
+      Find storage accounts with SFTP enabled. Enabling the SFTP endpoint adds
+      a flat hourly charge per storage account (about $0.30/h, roughly
+      $216-219 a month) whether or not it is used. SFTP can be switched off
+      and on again at any time; local users are kept.
+    resource: azure.storage
+    filters:
+      - type: value
+        key: 'properties.isSftpEnabled'
+        value: true
+    metadata:
+      category: cost-optimization
+      severity: medium
+      tier: free
+
+  # ========================================
+  # 🗄️ SQL DATABASE DTU MODEL (cost hint; the DTU model is not retired)
+  # ========================================
+
+  - name: leftsize-sql-database-dtu-model
+    description: |
+      Find larger Azure SQL Databases on the DTU purchasing model (Standard S3+ and Premium)
+      that may cost less on vCore.
+
+      The DTU model is still supported; Microsoft has not announced a retirement
+      (checked 2026-10-27). Reserved capacity and Azure Hybrid Benefit are vCore-only,
+      and vCore allows separate compute/storage sizing. Basic and S0-S2 are skipped:
+      small databases usually cost more on vCore.
+
+      ARM returns DTU databases with sku.tier Standard/Premium and sku.capacity = DTUs
+      (sku.name may be "S3" or "Standard"). S3 = 100 DTU, P1 = 125 DTU. Databases in
+      an elastic pool are skipped.
+
+      Reference: https://learn.microsoft.com/en-us/azure/azure-sql/database/migrate-dtu-to-vcore
+      Reference: https://learn.microsoft.com/en-us/azure/azure-sql/database/service-tiers-dtu
+    resource: azure.sql-database
+    filters:
+      - type: value
+        key: 'name'
+        op: ne
+        value: 'master'
+      - type: value
+        key: 'properties.elasticPoolId'
+        value: absent
+      - or:
+          - type: value
+            key: 'sku.tier'
+            value: 'Premium'
+          - and:
+              - type: value
+                key: 'sku.tier'
+                value: 'Standard'
+              - type: value
+                key: 'sku.capacity'
+                op: gte
+                value: 100
+    metadata:
+      category: cost-optimization
+      severity: low
+      tier: free
+
+  # --- Non-production tiers (PointFive batch 1, LeftSize/leftsize-action#35) ---
+  # Non-production is decided per resource by classify_environment in run.py (after
+  # Custodian): environment tags on the resource or its resource group, then words in
+  # the resource or resource group name, a resource group suffix such as -A or -T, then
+  # the subscription name/tags. Any production signal wins; resources without positive
+  # non-production evidence are never reported (POLICY_POST_FILTERS).
+
+  - name: leftsize-apim-premium-tier-nonprod
+    description: |
+      Find non-production API Management instances on the Standard or Premium tier
+      (classic or v2).
+
+      Developer (classic) costs about $48/month per instance and Basic v2 about $150,
+      against about $687 (Standard), $700 (Standard v2) and $2,795-2,800 (Premium,
+      Premium v2) per unit (westeurope list prices, Azure Retail Prices API, December 2026).
+      Classic tiers can move between Developer, Basic, Standard and Premium in place
+      (moving to or from Developer causes downtime); among the v2 tiers Microsoft
+      documents in-place changes only between Basic v2 and Standard v2, so Premium v2 and
+      a move between classic and v2 mean a new instance. Consumption, Developer, Basic and Basic v2 are not flagged.
+
+      Reference: https://learn.microsoft.com/en-us/azure/api-management/upgrade-and-scale
+      Reference: https://azure.microsoft.com/pricing/details/api-management/
+    resource: azure.api-management
+    filters:
+      - type: value
+        key: 'sku.name'
+        op: in
+        value: ['Standard', 'Premium', 'StandardV2', 'PremiumV2']
+    metadata:
+      category: cost-optimization
+      severity: medium
+      tier: free
+
+  - name: leftsize-servicebus-premium-nonprod
+    description: |
+      Find non-production Service Bus namespaces on the Premium tier.
+
+      Premium is billed per messaging unit (1, 2, 4, 8 or 16), about $677 per unit per
+      month in westeurope; Standard has a $10/month base charge plus operations (Azure
+      Retail Prices API, December 2026). A namespace can't be downgraded from Premium to
+      Standard in place (Microsoft's migration tool only upgrades Standard to Premium):
+      the fix is to create a Standard namespace, recreate the queues, topics and
+      subscriptions, move the applications and delete the Premium namespace. Premium-only
+      features (private endpoints and VNet service endpoints, messages over 256 KB,
+      geo-replication, customer-managed keys, JMS 2.0) block that move.
+
+      Reference: https://learn.microsoft.com/en-us/azure/service-bus-messaging/service-bus-premium-messaging
+      Reference: https://learn.microsoft.com/en-us/azure/service-bus-messaging/service-bus-migrate-standard-premium
+    resource: azure.servicebus-namespace
+    filters:
+      - type: value
+        key: 'sku.name'
+        value: 'Premium'
+    metadata:
+      category: cost-optimization
+      severity: medium
+      tier: free
+
+  - name: leftsize-postgresql-flexible-ha-nonprod
+    description: |
+      Find non-production Azure Database for PostgreSQL flexible servers with high
+      availability (zone-redundant or same-zone) turned on.
+
+      The standby replica uses the same compute and storage configuration as the
+      primary, so high availability roughly doubles the server's compute and storage cost.
+      Turning it off removes the standby and is an online operation
+      (`az postgres flexible-server update --zonal-resiliency Disabled`, Azure CLI 2.82.0 or later).
+      Stopped servers are skipped: a stopped server's compute isn't billed.
+
+      Reference: https://learn.microsoft.com/en-us/azure/postgresql/high-availability/concepts-high-availability
+      Reference: https://learn.microsoft.com/en-us/azure/postgresql/high-availability/how-to-configure-high-availability
+    resource: azure.postgresql-flexibleserver
+    filters:
+      - type: value
+        key: 'properties.highAvailability.mode'
+        op: in
+        value: ['ZoneRedundant', 'SameZone']
+      - type: value
+        key: 'properties.state'
+        op: ne
+        value: 'Stopped'
+    metadata:
+      category: cost-optimization
+      severity: medium
+      tier: free
+
+  - name: leftsize-cosmos-multi-region-nonprod
+    description: |
+      Find non-production Azure Cosmos DB accounts replicated to more than one region.
+
+      Provisioned throughput (RU/s) and storage are billed in every region of the
+      account, so each extra region adds roughly the cost of the first one. Regions are
+      counted from properties.locations (all regions of the account, read and write).
+      In single-region write mode the write region can't be removed; remove the read
+      regions instead (`az cosmosdb update --locations ...` with only the regions to keep).
+
+      Reference: https://learn.microsoft.com/en-us/azure/cosmos-db/how-to-manage-database-account
+      Reference: https://learn.microsoft.com/en-us/azure/cosmos-db/manage-with-cli
+    resource: azure.cosmosdb
+    filters:
+      - type: value
+        key: 'properties.locations'
+        value_type: size
+        op: gt
+        value: 1
+    metadata:
+      category: cost-optimization
+      severity: medium
+      tier: free
+
+  - name: leftsize-search-replicas-partitions-nonprod
+    description: |
+      Find non-production Azure AI Search services (dedicated tiers) with more than one
+      replica or more than one partition.
+
+      Dedicated services are billed per search unit (replicas x partitions): 2 replicas
+      x 2 partitions costs four times a 1 x 1 service. Extra replicas buy query
+      availability (SLA needs 2 replicas for reads, 3 for reads and writes) and query
+      throughput (queries per second), so check the query load before scaling down;
+      extra partitions only buy storage and indexing throughput. Free and Serverless
+      services have no replicas or partitions to scale and are not flagged.
+
+      Reference: https://learn.microsoft.com/en-us/azure/search/search-capacity-planning
+      Reference: https://azure.microsoft.com/pricing/details/search/
+    resource: azure.search
+    filters:
+      - type: value
+        key: 'sku.name'
+        op: in
+        value: ['basic', 'standard', 'standard2', 'standard3', 'storage_optimized_l1', 'storage_optimized_l2']
+      - or:
+          - type: value
+            key: 'properties.replicaCount'
+            op: gt
+            value: 1
+          - type: value
+            key: 'properties.partitionCount'
+            op: gt
+            value: 1
+    metadata:
+      category: cost-optimization
+      severity: medium
+      tier: free
+
+  # --- Storage, disk and network configuration (PointFive batch 2, LeftSize/leftsize-action#36) ---
+
+  - name: leftsize-snapshot-full-not-incremental
+    description: |
+      Find managed disk snapshots (7+ days old) stored as full snapshots that would cost
+      less as incremental snapshots.
+
+      Snapshots are billed on used size. Full snapshots can be stored on Premium SSD
+      (about $0.145/GB-month in westeurope) and every full snapshot of a disk holds a
+      complete copy; incremental snapshots are always stored on Standard HDD (about
+      $0.05/GB-month) and each one after the first holds only the changes since the
+      previous one (Azure Retail Prices API, December 2026). A lone full snapshot on
+      Standard HDD costs about the same as a first incremental one, so it is only
+      reported when it is on Premium storage or when the same disk has two or more full
+      snapshots of 7+ days (run.py _full_snapshots_worth_converting). A full snapshot
+      can't become incremental, but a Premium one can move to Standard HDD in place
+      (`az snapshot update --sku Standard_LRS`, same point in time, about a third of the
+      price); for a series of full snapshots the saving comes from taking the next ones as
+      incremental snapshots of the disk and deleting the full ones when they are no longer
+      needed.
+
+      Reference: https://learn.microsoft.com/en-us/azure/virtual-machines/disks-incremental-snapshots
+      Reference: https://learn.microsoft.com/en-us/azure/virtual-machines/disks-understand-billing#snapshot-billing
+    resource: azure.snapshot
+    filters:
+      - type: value
+        key: 'properties.incremental'
+        value: false
+      # Older than 7 days: skips short-lived snapshots taken around a change
+      - type: value
+        key: 'properties.timeCreated'
+        op: ge
+        value_type: age
+        value: 7
+    metadata:
+      category: cost-optimization
+      severity: low
+      tier: free
+
+  - name: leftsize-storage-geo-redundant-nonprod
+    description: |
+      Find non-production storage accounts with geo-redundant replication (GRS, RA-GRS,
+      GZRS or RA-GZRS).
+
+      Geo-redundancy keeps a second copy in the paired region: Hot block blob data costs
+      about $0.0392/GB-month on GRS and $0.049 on RA-GRS against $0.0196 on LRS, and
+      $0.046/$0.0575 on GZRS/RA-GZRS against $0.024 on ZRS (westeurope, first 50 TB,
+      Azure Retail Prices API, December 2026); every write also pays geo-replication data
+      transfer ($0.02/GB). GRS and RA-GRS move to LRS, and GZRS and RA-GZRS to ZRS, with
+      `az storage account update --sku` (no downtime, no charge; the secondary copy is
+      deleted, and an account that had read access is billed as RA-GRS for 30 more days).
+      Premium accounts are never geo-redundant and aren't matched.
+
+      Reference: https://learn.microsoft.com/en-us/azure/storage/common/redundancy-migration
+      Reference: https://azure.microsoft.com/pricing/details/storage/blobs/
+    resource: azure.storage
+    filters:
+      - type: value
+        key: 'sku.name'
+        op: in
+        value: ['Standard_GRS', 'Standard_RAGRS', 'Standard_GZRS', 'Standard_RAGZRS']
+    metadata:
+      category: cost-optimization
+      severity: medium
+      tier: free
+
+  - name: leftsize-app-gateway-min-capacity-high
+    description: |
+      Find running Application Gateway v2 (Standard_v2, WAF_v2) gateways whose autoscale
+      minimum instance count reserves more capacity than the busiest hour of the last 30
+      days used.
+
+      Each instance in the autoscale minimum reserves 10 capacity units, billed every hour
+      whether used or not: about $58/month per instance on Standard_v2 and $105 on WAF_v2
+      (westeurope, $0.008 and $0.0144 per capacity unit-hour, Azure Retail Prices API,
+      December 2026). The policy fetches the hourly average of Current Capacity Units
+      (CapacityUnits) for 30 days; run.py (_app_gateways_min_above_peak) takes the highest
+      hour, needs 14+ days of data, and keeps a gateway when its minimum is above what that
+      peak needs (ceil(peak / 10) instances, at least 1). Minimum 0 or 1 is never matched.
+      `az network application-gateway update --min-capacity` lowers it without downtime.
+
+      Reference: https://learn.microsoft.com/en-us/azure/application-gateway/understanding-pricing
+      Reference: https://learn.microsoft.com/en-us/azure/application-gateway/application-gateway-autoscaling-zone-redundant
+    resource: azure.application-gateway
+    filters:
+      - type: value
+        key: 'properties.sku.tier'
+        op: in
+        value: ['Standard_v2', 'WAF_v2']
+      - type: value
+        key: 'properties.autoscaleConfiguration.minCapacity'
+        op: ge
+        value: 2
+      - type: value
+        key: 'properties.provisioningState'
+        value: 'Succeeded'
+      # A stopped gateway isn't billed
+      - type: value
+        key: 'properties.operationalState'
+        value: 'Running'
+      # Fetches the hourly averages (always passes; run.py compares the peak with the
+      # minimum). No data means no match.
+      - type: metric
+        metric: 'CapacityUnits'
+        aggregation: 'average'
+        interval: 'PT1H'
+        timeframe: 720
+        op: ge
+        threshold: 0
+    metadata:
+      category: cost-optimization
+      severity: medium
+      tier: free
+
+  - name: leftsize-vm-ultra-ssd-enabled-unused
+    description: |
+      Find running VMs with Ultra Disk compatibility enabled but no Ultra Disk attached.
+
+      Azure charges a reservation fee per vCPU while Ultra Disk compatibility is enabled
+      on a VM without an attached Ultra Disk: about $0.0078 per vCPU-hour in westeurope,
+      ~$23/month for a 4-vCPU VM (Azure Retail Prices API, December 2026). The fee is
+      based on all vCPUs, also for constrained-core sizes. Turning compatibility off needs
+      the VM deallocated (`az vm deallocate`, `az vm update --ultra-ssd-enabled false`,
+      `az vm start`), so it means downtime.
+
+      Reference: https://learn.microsoft.com/en-us/azure/virtual-machines/disks-types#ultra-disk-vm-reservation-fee
+      Reference: https://learn.microsoft.com/en-us/azure/virtual-machines/disks-enable-ultra-ssd
+    resource: azure.vm
+    filters:
+      - type: value
+        key: 'properties.additionalCapabilities.ultraSSDEnabled'
+        value: true
+      - not:
+          - type: value
+            key: 'properties.storageProfile.dataDisks[].managedDisk.storageAccountType'
+            op: contains
+            value: 'UltraSSD_LRS'
+      # Power state needs the instance view (one GET per remaining VM, so it runs last)
+      - type: instance-view
+        key: 'statuses[].code'
+        op: intersect
+        value: ['PowerState/running']
+    metadata:
+      category: cost-optimization
+      severity: low
+      tier: free
+
+  - name: leftsize-sql-backup-geo-redundant-nonprod
+    description: |
+      Find non-production Azure SQL databases whose backups are stored geo-redundant
+      (requestedBackupStorageRedundancy Geo or GeoZone).
+
+      Geo-redundant (RA-GRS) backup storage costs twice locally or zone-redundant storage:
+      PITR backups beyond the free amount (equal to the database's maximum data size) about
+      $0.238 against $0.119/GB-month, and long-term retention backups $0.0595 against
+      $0.0298 (westeurope, Azure Retail Prices API, December 2026). Geo-redundant backups
+      are the default. `az sql db update --backup-storage-redundancy Local` (or Zone)
+      applies to future backups (may take up to 48 hours) and turns off geo-restore.
+      Only vCore General Purpose and Business Critical databases are matched: DTU
+      databases have PITR backup storage included in their price (only LTR is billed),
+      and Hyperscale (fixed at creation) and Basic can't be changed. master and
+      geo-secondaries are skipped too.
+
+      Reference: https://learn.microsoft.com/en-us/azure/azure-sql/database/automated-backups-change-settings
+      Reference: https://learn.microsoft.com/en-us/azure/azure-sql/database/automated-backups-overview#backup-storage-costs
+      Reference: https://azure.microsoft.com/pricing/details/azure-sql-database/single/
+    resource: azure.sql-database
+    filters:
+      - type: value
+        key: 'properties.requestedBackupStorageRedundancy'
+        op: in
+        value: ['Geo', 'GeoZone']
+      - type: value
+        key: 'name'
+        op: ne
+        value: 'master'
+      - type: value
+        key: 'sku.tier'
+        op: in
+        value: ['GeneralPurpose', 'BusinessCritical']
+      - type: value
+        key: 'properties.secondaryType'
+        value: absent
+    metadata:
+      category: cost-optimization
+      severity: low
+      tier: free

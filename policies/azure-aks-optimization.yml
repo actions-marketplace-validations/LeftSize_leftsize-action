@@ -5,62 +5,45 @@ policies:
   # These policies are separated from general Azure optimizations
   # because not all organizations use Kubernetes/AKS
   
-  - name: leftsize-orphaned-kubernetes-resources
-    description: "Find orphaned Kubernetes resources (PVCs, LoadBalancers, ConfigMaps) that reference deleted objects"
-    resource: azure.aks
-    filters:
-      # Only running clusters
-      - type: value
-        key: 'properties.powerState.code'
-        value: 'Running'
-      # Cluster has been running for at least 7 days (mature deployment)
-      - type: value
-        key: 'properties.creationTime'
-        op: 'le'
-        value_type: age
-        value: 7
-    # Note: This policy identifies AKS clusters for review
-    # Actual orphaned resource detection requires querying Kubernetes API
-    # Backend will use kubectl/client-go to find:
-    #   - PVCs without Pods
-    #   - LoadBalancer Services without backend Pods
-    #   - ConfigMaps/Secrets not referenced by any resource
-    #   - Completed/Failed Jobs older than 7 days
-    actions:
-      - type: tag
-        tag: leftsize-aks-orphaned-resources-check
-        value: 'scan-for-orphaned-k8s-resources'
-
   - name: leftsize-overprovisioned-aks-nodes
-    description: "Find AKS clusters with overprovisioned node pools (low CPU/memory utilization)"
+    description: |
+      Find running AKS clusters whose nodes averaged under 20% CPU and under 40%
+      memory (working set) over the last 7 days.
+
+      Uses the AKS platform metrics node_cpu_usage_percentage and
+      node_memory_working_set_percentage (no Container Insights needed), averaged
+      over all nodes. Clusters without metric data are skipped.
+
+      Reference: https://learn.microsoft.com/en-us/azure/azure-monitor/reference/supported-metrics/microsoft-containerservice-managedclusters-metrics
     resource: azure.aks
     filters:
       # Only running clusters
       - type: value
         key: 'properties.powerState.code'
         value: 'Running'
-      # Cluster has been stable for at least 14 days
-      - type: value
-        key: 'properties.creationTime'
-        op: 'le'
-        value_type: age
-        value: 14
       # Has at least one agent pool
       - type: value
         key: 'properties.agentPoolProfiles'
         value: present
-    # Note: Detection of actual over-provisioning requires:
-    #   1. Kubernetes Metrics Server data (kubectl top nodes)
-    #   2. Node pool CPU/memory requests vs allocatable
-    #   3. Pod resource utilization patterns
-    # Backend will identify:
-    #   - Nodes with <40% CPU/memory utilization
-    #   - Node pools that can be downsized
-    #   - Opportunities for node pool consolidation
-    actions:
-      - type: tag
-        tag: leftsize-aks-overprovisioned-check
-        value: 'analyze-node-pool-utilization'
+      # Low node CPU over 7 days (metric time grains go up to PT12H)
+      - type: metric
+        metric: 'node_cpu_usage_percentage'
+        aggregation: 'average'
+        timeframe: 168  # hours (7 days) — c7n-azure metric timeframe is in hours
+        interval: 'PT12H'
+        op: 'lt'
+        threshold: 20.0
+      # Low node memory over 7 days (memory is usually what limits pod packing)
+      - type: metric
+        metric: 'node_memory_working_set_percentage'
+        aggregation: 'average'
+        timeframe: 168
+        interval: 'PT12H'
+        op: 'lt'
+        threshold: 40.0
+    metadata:
+      category: cost-optimization
+      tier: free
 
   - name: leftsize-aks-cluster-autoscaler-disabled
     description: "Find AKS clusters without cluster autoscaler enabled"
@@ -70,26 +53,22 @@ policies:
       - type: value
         key: 'properties.powerState.code'
         value: 'Running'
-      # Check if cluster autoscaler is disabled on all node pools
+      # Cluster autoscaler is enabled on none of the node pools
       - type: value
-        key: 'properties.agentPoolProfiles[*].enableAutoScaling'
-        op: 'ne'
-        value: true
-      # Exclude very small dev clusters (1-2 nodes total)
+        key: "length(properties.agentPoolProfiles[?enableAutoScaling] || `[]`)"
+        value: 0
+      # Exclude very small clusters (fewer than 3 nodes across all pools)
       - type: value
-        key: 'properties.agentPoolProfiles[0].count'
+        key: "sum(properties.agentPoolProfiles[].count || `[]`)"
         op: 'gte'
         value: 3
-      # Cluster has been running for a while
-      - type: value
-        key: 'properties.creationTime'
-        op: 'le'
-        value_type: age
-        value: 14
     actions:
       - type: tag
         tag: leftsize-aks-enable-autoscaler
         value: 'consider-enabling-cluster-autoscaler'
+    metadata:
+      category: cost-optimization
+      tier: free
 
   - name: leftsize-aks-using-expensive-vm-sizes
     description: "Find AKS node pools using expensive VM sizes that could be optimized"
@@ -100,9 +79,10 @@ policies:
         key: 'properties.powerState.code'
         value: 'Running'
       # Check for expensive VM series in node pools
+      # Any node pool on one of these sizes
       - type: value
-        key: 'properties.agentPoolProfiles[*].vmSize'
-        op: 'in'
+        key: 'properties.agentPoolProfiles[].vmSize'
+        op: 'intersect'
         value: 
           # Memory-optimized (often overkill for general workloads)
           - 'Standard_E4s_v3'
@@ -120,32 +100,30 @@ policies:
       - type: tag
         tag: leftsize-aks-expensive-vms
         value: 'review-vm-size-optimization'
+    metadata:
+      category: cost-optimization
+      tier: free
 
   - name: leftsize-aks-dev-clusters-always-running
-    description: "Find non-production AKS clusters running 24/7"
+    description: |
+      Find running non-production AKS clusters, which can be stopped outside working hours.
+
+      Non-production is decided per resource by classify_environment in run.py (after
+      Custodian): environment tags on the resource or its resource group, then words
+      in the resource or resource group name (acc, test, dev, uat, staging, ...), then
+      a resource group suffix such as -A or -T, then the AWS account name/alias or Azure
+      subscription name/tags (one account per environment). Any production signal wins;
+      resources without positive non-production evidence are never reported.
     resource: azure.aks
     filters:
       # Only running clusters
       - type: value
         key: 'properties.powerState.code'
         value: 'Running'
-      # Tagged as dev/test/staging
-      - or:
-        - type: value
-          key: 'tags.Environment'
-          op: 'in'
-          value: ['dev', 'development', 'test', 'testing', 'staging', 'qa', 'sandbox']
-        - type: value
-          key: 'tags.environment'
-          op: 'in'
-          value: ['dev', 'development', 'test', 'testing', 'staging', 'qa', 'sandbox']
-      # Cluster has been running for at least 7 days
-      - type: value
-        key: 'properties.creationTime'
-        op: 'le'
-        value_type: age
-        value: 7
     actions:
       - type: tag
         tag: leftsize-aks-dev-always-on
         value: 'consider-start-stop-schedule'
+    metadata:
+      category: cost-optimization
+      tier: free
